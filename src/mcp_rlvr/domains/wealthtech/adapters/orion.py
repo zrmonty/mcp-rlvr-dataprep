@@ -125,3 +125,18 @@ class OrionPortfolioAdapter:
     ) -> dict[str, Any]:
         del payload, advisor_oid, reference_date
         raise PermissionError("OrionPortfolioAdapter does not support Salesforce task writes.")
+
+    def get_beneficiary_records(self, household_id: str) -> list[dict[str, Any]]:
+        del household_id
+        self._require_client()
+        return []
+
+    def get_fee_billing(self, household_id: str) -> dict[str, Any] | None:
+        del household_id
+        self._require_client()
+        return None
+
+    def get_compliance_disclosures(self, household_id: str) -> dict[str, Any] | None:
+        del household_id
+        self._require_client()
+        return None

@@ -1,8 +1,8 @@
-"""Reference 8-tool TOOL_CATALOG and Pydantic schemas for WealthTech MCP Data-Prep."""
+"""Production 8-tool TOOL_CATALOG and Pydantic schemas for WealthTech MCP Data-Prep."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from .common import OrionPeriod, OrionSection, ProvenanceModel, SourceSystem
 from .composite import (
@@ -20,6 +20,24 @@ from .msgraph import (
     run_get_upcoming_client_meetings,
 )
 from .orion import PortfolioSummaryInput, PortfolioSummaryOutput, run_get_portfolio_summary
+from .ria_extended import (
+    EXTENDED_RIA_TOOLS,
+    BeneficiaryEstateInput,
+    BeneficiaryEstateOutput,
+    FeeBillingInput,
+    FeeBillingOutput,
+    IpsComplianceInput,
+    IpsComplianceOutput,
+    RegBiAdvInput,
+    RegBiAdvOutput,
+    TaxLossHarvestInput,
+    TaxLossHarvestOutput,
+    run_get_beneficiary_estate_audit,
+    run_get_fee_billing_reconciliation,
+    run_get_ips_compliance_check,
+    run_get_reg_bi_adv_compliance,
+    run_get_tax_loss_harvest_audit,
+)
 from .salesforce import (
     CreateSalesforceTaskInput,
     CreateSalesforceTaskOutput,
@@ -105,33 +123,65 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
+EXTENDED_RIA_TOOL_CATALOG: dict[str, dict[str, Any]] = {
+    **TOOL_CATALOG,
+    **EXTENDED_RIA_TOOLS,
+}
+
+
+def get_tool_catalog(
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+) -> dict[str, dict[str, Any]]:
+    """Return either the strict 8-tool production catalog or the 13-tool extended RIA catalog."""
+    if domain_pack == "ria_extended":
+        return EXTENDED_RIA_TOOL_CATALOG
+    return TOOL_CATALOG
+
+
 __all__ = [
+    "EXTENDED_RIA_TOOL_CATALOG",
     "TOOL_CATALOG",
+    "BeneficiaryEstateInput",
+    "BeneficiaryEstateOutput",
     "ClientReviewPacketInput",
     "ClientReviewPacketOutput",
     "CreateSalesforceTaskInput",
     "CreateSalesforceTaskOutput",
     "FapPlanningSnapshotInput",
     "FapPlanningSnapshotOutput",
+    "FeeBillingInput",
+    "FeeBillingOutput",
     "HouseholdBriefInput",
     "HouseholdBriefOutput",
     "HouseholdMatch",
+    "IpsComplianceInput",
+    "IpsComplianceOutput",
     "MeetingItem",
     "OrionPeriod",
     "OrionSection",
     "PortfolioSummaryInput",
     "PortfolioSummaryOutput",
     "ProvenanceModel",
+    "RegBiAdvInput",
+    "RegBiAdvOutput",
     "ResolveHouseholdInput",
     "ResolveHouseholdOutput",
     "SourceSystem",
+    "TaxLossHarvestInput",
+    "TaxLossHarvestOutput",
     "UpcomingMeetingsInput",
     "UpcomingMeetingsOutput",
     "ZocksMeetingPrepInput",
     "ZocksMeetingPrepOutput",
+    "get_tool_catalog",
+    "run_get_beneficiary_estate_audit",
     "run_get_fap_planning_snapshot",
+    "run_get_fee_billing_reconciliation",
     "run_get_household_brief",
+    "run_get_ips_compliance_check",
     "run_get_portfolio_summary",
+    "run_get_reg_bi_adv_compliance",
+    "run_get_tax_loss_harvest_audit",
     "run_get_upcoming_client_meetings",
     "run_get_zocks_meeting_prep",
     "run_prepare_client_review_packet",

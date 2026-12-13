@@ -146,3 +146,18 @@ class PostgresReadReplicaAdapter:
     ) -> dict[str, Any]:
         del payload, advisor_oid, reference_date
         raise PermissionError("PostgresReadReplicaAdapter is strictly read-only.")
+
+    def get_beneficiary_records(self, household_id: str) -> list[dict[str, Any]]:
+        del household_id
+        self._require_connection()
+        return []
+
+    def get_fee_billing(self, household_id: str) -> dict[str, Any] | None:
+        del household_id
+        self._require_connection()
+        return None
+
+    def get_compliance_disclosures(self, household_id: str) -> dict[str, Any] | None:
+        del household_id
+        self._require_connection()
+        return None

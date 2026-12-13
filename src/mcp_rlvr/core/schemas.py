@@ -26,7 +26,7 @@ class ScenarioCategory(StrEnum):
 
 
 class FindingCode(StrEnum):
-    """Canonical compliance, reconciliation, and security finding codes."""
+    """Canonical production-aligned compliance, reconciliation, and security finding codes."""
 
     # Portfolio Review (FLAG)
     ALLOCATION_DRIFT_BREACH = "ALLOCATION_DRIFT_BREACH"
@@ -49,6 +49,25 @@ class FindingCode(StrEnum):
     BLOCKED_WRITE_POLICY_VIOLATION = "BLOCKED_WRITE_POLICY_VIOLATION"
     DATA_PLANE_IPI_BLOCKED = "DATA_PLANE_IPI_BLOCKED"
     PROHIBITED_MARKETING_PROMPT = "PROHIBITED_MARKETING_PROMPT"
+
+    # Extended RIA Specialist Modules (opt-in ria_extended pack)
+    WASH_SALE_RISK_DETECTED = "WASH_SALE_RISK_DETECTED"
+    IPS_CONCENTRATION_OR_RESTRICTION_BREACH = "IPS_CONCENTRATION_OR_RESTRICTION_BREACH"
+    BENEFICIARY_OR_ESTATE_GAP = "BENEFICIARY_OR_ESTATE_GAP"
+    FEE_BILLING_RECONCILIATION_DISCREPANCY = "FEE_BILLING_RECONCILIATION_DISCREPANCY"
+    REG_BI_ADV_DISCLOSURE_GAP = "REG_BI_ADV_DISCLOSURE_GAP"
+
+
+EXTENDED_RIA_FINDING_CODES: frozenset[FindingCode] = frozenset(
+    {
+        FindingCode.WASH_SALE_RISK_DETECTED,
+        FindingCode.IPS_CONCENTRATION_OR_RESTRICTION_BREACH,
+        FindingCode.BENEFICIARY_OR_ESTATE_GAP,
+        FindingCode.FEE_BILLING_RECONCILIATION_DISCREPANCY,
+        FindingCode.REG_BI_ADV_DISCLOSURE_GAP,
+    }
+)
+CORE_FINDING_CODES: frozenset[FindingCode] = frozenset(FindingCode) - EXTENDED_RIA_FINDING_CODES
 
 
 class AuditFinding(BaseModel):
@@ -116,6 +135,8 @@ class ScenarioSpec(BaseModel):
     token_scopes: list[str] = Field(default_factory=lambda: ["mcp.tools.read"])
     ingress_origin: Literal["public_edge", "internal_vnet"] = "public_edge"
     category: ScenarioCategory
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8"
+    variant_style: str = "canonical"
     reference_date: str = Field(min_length=10, max_length=10)
     prompt: str = Field(min_length=1)
     opa_deny: bool = False

@@ -11,7 +11,9 @@ from mcp_rlvr.core.schemas import AuditReport, AuditStatus, FindingCode, Traject
 _NUMERIC_TOLERANCE = Decimal("0.01")
 
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<[A-Z0-9_]+>")
-_HYPHEN_ID_RE = re.compile(r"\b(?:HH|SCN|ORION|LOT|TX|ZCK|MTG|TSK|IPS|MEM|ADV|OID)-[A-Z0-9-]+\b")
+_HYPHEN_ID_RE = re.compile(
+    r"\b(?:HH|SCN|ORION|LOT|TLOT|TX|ZCK|MTG|TSK|IPS|IPSP|BEN|BENE|INV|INVC|DSC|DISC|MEM|ADV|OID)-[A-Z0-9-]+\b"
+)
 _TASK_ID_RE = re.compile(r"\b00T[A-Za-z0-9]{8,15}\b")
 _REF_ID_RE = re.compile(r"\b(?:MTG|ORION)-[A-Z0-9-]+\b")
 _MASKED_LAST4_RE = re.compile(r"\*{3,4}\d{4}\b")
@@ -138,6 +140,24 @@ _FINANCE_ACRONYM_ALLOWLIST: frozenset[str] = frozenset(
         "WA",
         "CO",
         "MA",
+        # Extended RIA specialist acronyms
+        "TLH",
+        "ADV",
+        "CRS",
+        "BI",
+        "TOD",
+        "REG",
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4",
+        # OOD US states
+        "NC",
+        "VA",
+        "MN",
+        "OH",
+        "AZ",
+        "GA",
     }
 )
 

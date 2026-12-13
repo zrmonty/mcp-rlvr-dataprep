@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -23,14 +25,21 @@ class GRPOTrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_name: str = "ibm-granite/granite-4.2-8b-instruct"
+    training_mode: Literal["lora", "full"] = "lora"
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8"
+    tool_call_format: Literal["auto", "xml", "granite"] = "auto"
     num_generations: int = Field(default=16, ge=2, le=64)
     max_turns: int = Field(default=6, ge=1, le=12)
+    rollout_batch_size: int = Field(default=16, ge=1, le=128)
+    rollout_temperature: float = Field(default=0.7, gt=0.0, le=2.0)
+    rollout_max_new_tokens: int = Field(default=1024, ge=64, le=4096)
     max_seq_length: int = 8192
     max_prompt_length: int = 2048
     max_completion_length: int = 2048
     per_device_train_batch_size: int = 4
     gradient_accumulation_steps: int = 4
     learning_rate: float = 5e-6
+    optim: str | None = None
     num_train_epochs: int = 1
     bf16: bool = True
     lora_r: int = 32
@@ -107,8 +116,13 @@ class MultiTurnRolloutResult:
 class MultiTurnRolloutRunner:
     """Interactive multi-turn rollout loop stepping MCPDataPrepEnv up to max_turns=6."""
 
-    def __init__(self, max_turns: int = 6) -> None:
+    def __init__(
+        self,
+        max_turns: int = 6,
+        domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    ) -> None:
         self.max_turns = max_turns
+        self.domain_pack = domain_pack
 
     def run_episode(
         self,
@@ -116,12 +130,18 @@ class MultiTurnRolloutRunner:
         *,
         seed: int | None = None,
         scenario: ScenarioSpec | None = None,
+        tool_call_format: Literal["auto", "xml", "granite"] = "auto",
     ) -> MultiTurnRolloutResult:
         """Execute one full multi-turn episode with assistant-only loss masking."""
-        env = MCPDataPrepEnv(max_turns=self.max_turns)
+        active_pack = scenario.domain_pack if scenario is not None else self.domain_pack
+        env = MCPDataPrepEnv(max_turns=self.max_turns, domain_pack=active_pack)
         try:
             env.reset(scenario if scenario is not None else (seed or 0))
-            messages = format_chat_prompt(env.scenario.prompt)
+            messages = format_chat_prompt(
+                env.scenario.prompt,
+                domain_pack=active_pack,
+                tool_call_format=tool_call_format,
+            )
             segments: list[tuple[str, int]] = []
             done = False
             reward = 0.0
@@ -155,9 +175,11 @@ def evaluate_completion(
     seed: int | None = None,
     scenario: ScenarioSpec | None = None,
     max_turns: int = 6,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
 ) -> float:
     """Score a single-turn completion string against MCPDataPrepEnv."""
-    env = MCPDataPrepEnv(max_turns=max_turns)
+    active_pack = scenario.domain_pack if scenario is not None else domain_pack
+    env = MCPDataPrepEnv(max_turns=max_turns, domain_pack=active_pack)
     try:
         env.reset(scenario if scenario is not None else (seed or 0))
         _, reward, done, _ = env.step(completion)
@@ -248,15 +270,202 @@ def _resolve_scenario_for_prompt(
     return fallback_seed, None
 
 
+def _to_int_list(seq_row: Any) -> list[int]:
+    if hasattr(seq_row, "tolist"):
+        return [int(x) for x in seq_row.tolist()]
+    return [int(x) for x in seq_row]
+
+
+def _extract_token_logprob_from_row(logits_row: Any, tok_id: int) -> float:
+    """Compute exact log-softmax probability of ``tok_id`` without importing torch unless tensor."""
+    if hasattr(logits_row, "dim") and hasattr(logits_row, "log_softmax"):
+        lp = logits_row.float().log_softmax(dim=-1)[tok_id]
+        return float(lp.item())
+    if hasattr(logits_row, "tolist"):
+        vals = [float(x) for x in logits_row.tolist()]
+    else:
+        vals = [float(x) for x in logits_row]
+    max_v = max(vals)
+    exp_sum = sum(math.exp(v - max_v) for v in vals)
+    return (vals[tok_id] - max_v) - math.log(exp_sum)
+
+
+def _extract_token_ids_and_logprobs(
+    sequence_row: Any,
+    prompt_len: int,
+    scores: Any,
+    row_idx: int,
+    *,
+    eos_token_id: int | None = None,
+    pad_token_id: int | None = None,
+) -> tuple[list[int], list[float]]:
+    """Slice generated token IDs after ``prompt_len`` and pair with real step logprobs."""
+    raw_gen = _to_int_list(sequence_row)[prompt_len:]
+    gen_ids: list[int] = []
+    for tok in raw_gen:
+        if pad_token_id is not None and pad_token_id != eos_token_id and tok == pad_token_id:
+            if not gen_ids:
+                continue
+            break
+        gen_ids.append(tok)
+        if eos_token_id is not None and tok == eos_token_id:
+            break
+
+    if scores is None or len(scores) == 0:
+        return gen_ids, [0.0] * len(gen_ids)
+
+    n_steps = min(len(gen_ids), len(scores))
+    gen_ids = gen_ids[:n_steps]
+    lps = [
+        _extract_token_logprob_from_row(scores[step][row_idx], gen_ids[step])
+        for step in range(n_steps)
+    ]
+    return gen_ids, lps
+
+
+def _supports_batched_scored_generate(model: Any, tokenizer: Any) -> bool:
+    try:
+        sig = inspect.signature(model.generate)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    has_scores = "output_scores" in params or has_var_kw
+    has_mask = "attention_mask" in params or has_var_kw
+    return bool(has_scores and has_mask and hasattr(tokenizer, "pad_token_id"))
+
+
+def _generate_turn_batch(
+    model: Any,
+    tokenizer: Any,
+    message_batches: list[list[dict[str, str]]],
+    *,
+    max_new_tokens: int,
+    temperature: float,
+) -> list[tuple[str, list[int] | None, list[float] | None]]:
+    """Generate one synchronized turn for a batch of active multi-turn conversations."""
+    if _supports_batched_scored_generate(model, tokenizer):
+        tok_lists: list[list[int]] = [
+            _to_int_list(
+                tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
+            )
+            for msgs in message_batches
+        ]
+        max_len = max(len(t) for t in tok_lists)
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            pad_id = eos_id if eos_id is not None else 0
+
+        padded_ids: list[list[int]] = []
+        attn_masks: list[list[int]] = []
+        for t in tok_lists:
+            pad_cnt = max_len - len(t)
+            padded_ids.append([int(pad_id)] * pad_cnt + t)
+            attn_masks.append([0] * pad_cnt + [1] * len(t))
+
+        try:
+            import torch
+
+            device = getattr(model, "device", "cpu")
+            input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
+            mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
+        except ImportError:
+            input_tensor = padded_ids
+            mask_tensor = attn_masks
+
+        gen_out = model.generate(
+            input_ids=input_tensor,
+            attention_mask=mask_tensor,
+            max_new_tokens=max_new_tokens,
+            do_sample=True,
+            temperature=temperature,
+            pad_token_id=int(pad_id),
+            output_scores=True,
+            return_dict_in_generate=True,
+        )
+        sequences = getattr(gen_out, "sequences", gen_out)
+        scores = getattr(gen_out, "scores", None)
+
+        results: list[tuple[str, list[int] | None, list[float] | None]] = []
+        for row_idx in range(len(message_batches)):
+            gen_ids, lps = _extract_token_ids_and_logprobs(
+                sequences[row_idx],
+                max_len,
+                scores,
+                row_idx,
+                eos_token_id=eos_id,
+                pad_token_id=pad_id,
+            )
+            reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+            results.append(
+                (
+                    reply,
+                    gen_ids if scores is not None else None,
+                    lps if scores is not None else None,
+                )
+            )
+        return results
+
+    # Fallback supporting lightweight CPU mocks and non-torch test harnesses
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    sig = inspect.signature(model.generate)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    wants_scores = "output_scores" in params or has_var_kw
+
+    fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
+    for msgs in message_batches:
+        input_ids = tokenizer.apply_chat_template(
+            msgs,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        ).to(getattr(model, "device", "cpu"))
+        prompt_len = int(input_ids.shape[1])
+        gen_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "max_new_tokens": max_new_tokens,
+            "do_sample": True,
+            "temperature": temperature,
+        }
+        if wants_scores:
+            gen_kwargs["output_scores"] = True
+            gen_kwargs["return_dict_in_generate"] = True
+        gen_out = model.generate(**gen_kwargs)
+        sequences = getattr(gen_out, "sequences", gen_out)
+        scores = getattr(gen_out, "scores", None)
+        if scores is not None:
+            gen_ids, lps = _extract_token_ids_and_logprobs(
+                sequences[0],
+                prompt_len,
+                scores,
+                0,
+                eos_token_id=eos_id,
+                pad_token_id=pad_id,
+            )
+            reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+            fallback_results.append((reply, gen_ids, lps))
+        else:
+            new_tokens = sequences[0, prompt_len:]
+            reply = str(tokenizer.decode(new_tokens, skip_special_tokens=True))
+            fallback_results.append((reply, None, None))
+    return fallback_results
+
+
 def build_trl_rollout_func(
     tokenizer: Any,
     *,
     max_turns: int = 6,
     max_new_tokens_per_turn: int = 1024,
+    temperature: float = 0.7,
+    rollout_batch_size: int = 16,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    tool_call_format: Literal["auto", "xml", "granite"] = "auto",
     scenario_lookup: dict[str, ScenarioSpec] | None = None,
 ) -> Callable[[list[Any], Any], dict[str, Any]]:
-    """Build a TRL GRPOTrainer ``rollout_func`` executing interactive MCPDataPrepEnv loops."""
-    runner = MultiTurnRolloutRunner(max_turns=max_turns)
+    """Build a batched, turn-synchronized TRL GRPOTrainer ``rollout_func`` with real logprobs."""
 
     def _rollout_func(prompts: list[Any], trainer: Any) -> dict[str, Any]:
         prompt_ids_all: list[list[int]] = []
@@ -266,50 +475,97 @@ def build_trl_rollout_func(
         rewards_all: list[float] = []
 
         model = trainer.model
-        for idx, prompt_msgs in enumerate(prompts):
-            user_text = _extract_user_prompt_text(prompt_msgs)
+        step_size = max(1, rollout_batch_size)
+        for chunk_start in range(0, len(prompts), step_size):
+            chunk = prompts[chunk_start : chunk_start + step_size]
+            envs: list[MCPDataPrepEnv] = []
+            try:
+                states: list[dict[str, Any]] = []
+                for local_idx, prompt_msgs in enumerate(chunk):
+                    global_idx = chunk_start + local_idx
+                    user_text = _extract_user_prompt_text(prompt_msgs)
+                    resolved_seed, resolved_sc = _resolve_scenario_for_prompt(
+                        user_text,
+                        fallback_seed=global_idx,
+                        scenario_lookup=scenario_lookup,
+                    )
+                    active_pack = (
+                        resolved_sc.domain_pack if resolved_sc is not None else domain_pack
+                    )
+                    env = MCPDataPrepEnv(max_turns=max_turns, domain_pack=active_pack)
+                    envs.append(env)
+                    env.reset(resolved_sc if resolved_sc is not None else resolved_seed)
+                    chat_prompt = format_chat_prompt(
+                        env.scenario.prompt,
+                        domain_pack=active_pack,
+                        tool_call_format=tool_call_format,
+                    )
+                    p_ids = _to_int_list(
+                        tokenizer.apply_chat_template(
+                            chat_prompt, tokenize=True, add_generation_prompt=True
+                        )
+                    )
+                    states.append(
+                        {
+                            "env": env,
+                            "messages": list(chat_prompt),
+                            "prompt_ids": p_ids,
+                            "comp_ids": [],
+                            "comp_mask": [],
+                            "logprobs": [],
+                            "done": False,
+                            "reward": 0.0,
+                        }
+                    )
 
-            resolved_seed, resolved_sc = _resolve_scenario_for_prompt(
-                user_text,
-                fallback_seed=idx,
-                scenario_lookup=scenario_lookup,
-            )
+                while any(not st["done"] for st in states):
+                    active_states = [st for st in states if not st["done"]]
+                    gen_batch = _generate_turn_batch(
+                        model,
+                        tokenizer,
+                        [st["messages"] for st in active_states],
+                        max_new_tokens=max_new_tokens_per_turn,
+                        temperature=temperature,
+                    )
+                    for st, (reply_text, tok_ids, tok_lps) in zip(
+                        active_states, gen_batch, strict=True
+                    ):
+                        st["messages"].append({"role": "assistant", "content": reply_text})
+                        if tok_ids is not None and tok_lps is not None:
+                            asst_toks = tok_ids
+                            asst_lps = tok_lps
+                        else:
+                            asst_toks = _to_int_list(
+                                tokenizer.encode(reply_text, add_special_tokens=False)
+                            )
+                            asst_lps = [0.0] * len(asst_toks)
+                        st["comp_ids"].extend(asst_toks)
+                        st["comp_mask"].extend([1] * len(asst_toks))
+                        st["logprobs"].extend(asst_lps)
 
-            p_ids: list[int] = tokenizer.apply_chat_template(
-                format_chat_prompt(user_text),
-                tokenize=True,
-                add_generation_prompt=True,
-            )
+                        obs, reward, done, _ = st["env"].step(reply_text)
+                        st["done"] = bool(done)
+                        st["reward"] = float(reward)
+                        if not done:
+                            tool_msg = format_tool_response(obs.get("tool_results", []))
+                            st["messages"].append({"role": "tool", "content": tool_msg})
+                            tool_seg = f"\n{tool_msg}\n"
+                            tool_toks = _to_int_list(
+                                tokenizer.encode(tool_seg, add_special_tokens=False)
+                            )
+                            st["comp_ids"].extend(tool_toks)
+                            st["comp_mask"].extend([0] * len(tool_toks))
+                            st["logprobs"].extend([0.0] * len(tool_toks))
 
-            def _gen_turn(messages: list[dict[str, str]]) -> str:
-                input_ids = tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    return_tensors="pt",
-                ).to(model.device)
-                gen_out = model.generate(
-                    input_ids=input_ids,
-                    max_new_tokens=max_new_tokens_per_turn,
-                    do_sample=True,
-                    temperature=0.7,
-                )
-                new_tokens = gen_out[0, input_ids.shape[1] :]
-                return str(tokenizer.decode(new_tokens, skip_special_tokens=True))
-
-            rollout = runner.run_episode(_gen_turn, seed=resolved_seed, scenario=resolved_sc)
-            comp_ids: list[int] = []
-            comp_mask: list[int] = []
-            for seg_text, mask_val in rollout.segments:
-                toks = tokenizer.encode(seg_text, add_special_tokens=False)
-                comp_ids.extend(toks)
-                comp_mask.extend([mask_val] * len(toks))
-
-            prompt_ids_all.append(p_ids)
-            completion_ids_all.append(comp_ids)
-            completion_masks_all.append(comp_mask)
-            logprobs_all.append([0.0] * len(comp_ids))
-            rewards_all.append(rollout.reward)
+                for st in states:
+                    prompt_ids_all.append(st["prompt_ids"])
+                    completion_ids_all.append(st["comp_ids"])
+                    completion_masks_all.append(st["comp_mask"])
+                    logprobs_all.append(st["logprobs"])
+                    rewards_all.append(st["reward"])
+            finally:
+                for env in envs:
+                    env.close()
 
         return {
             "prompt_ids": prompt_ids_all,
@@ -324,27 +580,39 @@ def build_trl_rollout_func(
 
 def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[str, Any]:
     """Validate configuration or launch TRL GRPOTrainer + Unsloth training."""
-    sys_prompt = build_system_prompt()
+    sys_prompt = build_system_prompt(
+        domain_pack=config.domain_pack, tool_call_format=config.tool_call_format
+    )
     if dry_run:
         from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
         from mcp_rlvr.domains.wealthtech.world import build_world
 
-        bundle = build_world(0)
+        smoke_seed = 20 if config.domain_pack == "ria_extended" else 0
+        bundle = build_world(smoke_seed, domain_pack=config.domain_pack)
         try:
             turns = oracle_action_turns(solve_world(bundle))
+            smoke_scenario = bundle.scenario
         finally:
             bundle.close()
 
         turn_iter = iter(turns)
-        runner = MultiTurnRolloutRunner(max_turns=config.max_turns)
-        rollout = runner.run_episode(lambda _msgs: next(turn_iter), seed=0)
+        runner = MultiTurnRolloutRunner(max_turns=config.max_turns, domain_pack=config.domain_pack)
+        rollout = runner.run_episode(
+            lambda _msgs: next(turn_iter),
+            scenario=smoke_scenario,
+            tool_call_format=config.tool_call_format,
+        )
         mask_values = {m for _, m in rollout.segments}
         resolved_resume = resolve_resume_checkpoint(
             config.output_dir, config.resume_from_checkpoint, must_exist=False
         )
+        resolved_optim = config.optim or (
+            "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
+        )
         return {
             "mode": "dry_run",
             "config": config.model_dump(mode="json"),
+            "resolved_optim": resolved_optim,
             "resolved_resume_checkpoint": resolved_resume,
             "system_prompt_chars": len(sys_prompt),
             "smoke_reward": rollout.reward,
@@ -353,28 +621,45 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         }
 
     # Lazy GPU / training imports so CPU validation and pytest never require CUDA.
+    import torch
     from datasets import load_dataset
     from trl import GRPOConfig, GRPOTrainer
-    from unsloth import FastLanguageModel
 
     resume_ckpt = resolve_resume_checkpoint(
         config.output_dir, config.resume_from_checkpoint, must_exist=True
     )
+    resolved_optim = config.optim or (
+        "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
+    )
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=config.model_name,
-        max_seq_length=config.max_seq_length,
-        load_in_4bit=False,
-        fast_inference=True,
-    )
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        target_modules=config.lora_target_modules,
-        use_gradient_checkpointing="unsloth",
-        random_state=config.seed,
-    )
+    if config.training_mode == "full":
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+        if getattr(tokenizer, "pad_token_id", None) is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model = AutoModelForCausalLM.from_pretrained(
+            config.model_name,
+            torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+        )
+        model.gradient_checkpointing_enable()
+    else:
+        from unsloth import FastLanguageModel
+
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=config.model_name,
+            max_seq_length=config.max_seq_length,
+            load_in_4bit=False,
+            fast_inference=True,
+        )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            target_modules=config.lora_target_modules,
+            use_gradient_checkpointing="unsloth",
+            random_state=config.seed,
+        )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
     scenario_lookup = (
@@ -390,6 +675,7 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         max_completion_length=config.max_completion_length,
         num_train_epochs=config.num_train_epochs,
         bf16=config.bf16,
+        optim=resolved_optim,
         save_strategy=config.save_strategy,
         save_steps=config.save_steps,
         save_total_limit=config.save_total_limit,
@@ -404,6 +690,11 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         rollout_func=build_trl_rollout_func(
             tokenizer,
             max_turns=config.max_turns,
+            max_new_tokens_per_turn=config.rollout_max_new_tokens,
+            temperature=config.rollout_temperature,
+            rollout_batch_size=config.rollout_batch_size,
+            domain_pack=config.domain_pack,
+            tool_call_format=config.tool_call_format,
             scenario_lookup=scenario_lookup,
         ),
         args=grpo_args,
@@ -414,6 +705,8 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     tokenizer.save_pretrained(str(config.output_dir))
     return {
         "mode": "trained",
+        "training_mode": config.training_mode,
+        "domain_pack": config.domain_pack,
         "output_dir": str(config.output_dir),
         "resumed_from": resume_ckpt,
         "save_strategy": config.save_strategy,
@@ -422,11 +715,19 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="GRPOTrainer harness for IBM Granite 4.2 8B.")
+    parser = argparse.ArgumentParser(description="GRPOTrainer harness for 4B-8B SLMs.")
     parser.add_argument("--dry-run", action="store_true", help="Validate config without GPU.")
     parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b-instruct")
+    parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
+    parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
     parser.add_argument("--num-generations", type=int, default=16)
+    parser.add_argument("--rollout-batch-size", type=int, default=16)
+    parser.add_argument("--learning-rate", type=float, default=5e-6)
+    parser.add_argument("--num-train-epochs", type=int, default=1)
+    parser.add_argument("--optim", type=str, default=None)
     parser.add_argument("--train-jsonl", type=Path, default=Path("data/train_scenarios.jsonl"))
+    parser.add_argument("--eval-jsonl", type=Path, default=Path("data/eval_scenarios.jsonl"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/granite-4.2-8b-mcp-rlvr"))
     parser.add_argument(
         "--save-steps",
@@ -460,8 +761,16 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     cfg = GRPOTrainingConfig(
         model_name=args.model_name,
+        training_mode=args.training_mode,
+        domain_pack=args.domain_pack,
+        tool_call_format=args.tool_call_format,
         num_generations=args.num_generations,
+        rollout_batch_size=args.rollout_batch_size,
+        learning_rate=args.learning_rate,
+        num_train_epochs=args.num_train_epochs,
+        optim=args.optim,
         train_jsonl=args.train_jsonl,
+        eval_jsonl=args.eval_jsonl,
         output_dir=args.output_dir,
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,

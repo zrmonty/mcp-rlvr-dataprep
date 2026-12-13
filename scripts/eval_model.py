@@ -9,7 +9,7 @@ import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
 from statistics import mean
-from typing import Any
+from typing import Any, Literal
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.gateway_sim import GatewayMiddleware
@@ -35,6 +35,51 @@ def _load_eval_scenarios(eval_jsonl: Path, limit: int | None = None) -> list[Sce
             if limit is not None and len(specs) >= limit:
                 break
     return specs
+
+
+def _load_hf_local_generator(
+    *, model_path: str, adapter_path: Path | None = None, max_new_tokens: int = 1536
+) -> Any:
+    """Lazy-load a local HF / Peft checkpoint for deterministic H100 evaluation."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tok_source = str(adapter_path) if adapter_path is not None else model_path
+    tokenizer = AutoTokenizer.from_pretrained(tok_source)
+    if getattr(tokenizer, "pad_token_id", None) is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+    base_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype)
+    if adapter_path is not None:
+        from peft import PeftModel
+
+        hf_model = PeftModel.from_pretrained(base_model, str(adapter_path))
+    else:
+        hf_model = base_model
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    hf_model = hf_model.to(device)
+    hf_model.eval()
+
+    def _generate(messages: list[dict[str, str]]) -> str:
+        input_ids = tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_tensors="pt",
+        ).to(hf_model.device)
+        with torch.no_grad():
+            out = hf_model.generate(
+                input_ids=input_ids,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                pad_token_id=int(tokenizer.pad_token_id),
+            )
+        new_toks = out[0, input_ids.shape[1] :]
+        return str(tokenizer.decode(new_toks, skip_special_tokens=True))
+
+    return _generate
 
 
 def _openai_compat_chat(
@@ -71,25 +116,57 @@ def evaluate_scenarios(
     base_url: str = "",
     model: str = "",
     api_key_env: str = "OPENAI_API_KEY",
+    adapter_path: Path | None = None,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+    failure_dump_jsonl: Path | None = None,
+    max_failure_dumps: int = 50,
 ) -> dict[str, Any]:
-    """Evaluate a policy backend across ``scenarios`` via MCPDataPrepEnv."""
-    env = MCPDataPrepEnv(max_turns=6)
+    """Evaluate a policy backend across ``scenarios`` via MCPDataPrepEnv with diagnostics."""
+    env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
+    local_gen = (
+        _load_hf_local_generator(model_path=model, adapter_path=adapter_path)
+        if backend == "hf-local"
+        else None
+    )
+    if backend == "hf-local" and not model:
+        raise ValueError("--model is required for hf-local backend")
+
     rewards: list[float] = []
     exact_ones = 0
     s1_passes = 0
     s2_grounding_passes = 0
     s2_compliance_passes = 0
     status_matches = 0
+    turn_limit_exceeded_count = 0
     f1_scores: list[float] = []
     turns_list: list[int] = []
     dup_counts: list[int] = []
     report_tokens: list[int] = []
     by_category: dict[str, list[float]] = {}
+    by_trap_tag: dict[str, list[float]] = {}
+    failure_mode_counts: dict[str, int] = {
+        "schema_fail": 0,
+        "grounding_fail": 0,
+        "compliance_fail": 0,
+        "status_mismatch": 0,
+        "missing_finding_codes": 0,
+        "spurious_finding_codes": 0,
+        "incomplete_source_coverage": 0,
+        "duplicate_tool_loop": 0,
+        "turn_limit_exceeded": 0,
+    }
+    status_confusion: dict[str, dict[str, int]] = {
+        st: {"PASS": 0, "FLAG": 0, "ESCALATE": 0, "NONE": 0} for st in ("PASS", "FLAG", "ESCALATE")
+    }
+    code_stats: dict[str, dict[str, int]] = {}
+    failure_records: list[dict[str, Any]] = []
 
     try:
         for sc in scenarios:
             env.reset(sc)
             oracle = env.oracle
+            last_obs: dict[str, Any] = {}
 
             if backend == "oracle":
                 turn_iter = iter(oracle_action_turns(oracle))
@@ -97,7 +174,7 @@ def evaluate_scenarios(
                 reward = 0.0
                 info: dict[str, Any] = {}
                 for action in turn_iter:
-                    _, reward, done, info = env.step(action)
+                    last_obs, reward, done, info = env.step(action)
             elif backend == "always-escalate":
                 fake_report = AuditReport(
                     household_id=sc.household_id,
@@ -113,25 +190,31 @@ def evaluate_scenarios(
                     f"<think>Always escalate baseline.</think>\n"
                     f"<final_report>{fake_report.model_dump_json()}</final_report>"
                 )
-                _, reward, done, info = env.step(action)
-            elif backend == "openai-compat":
-                if not base_url or not model:
+                last_obs, reward, done, info = env.step(action)
+            elif backend in {"openai-compat", "hf-local"}:
+                if backend == "openai-compat" and (not base_url or not model):
                     raise ValueError("--base-url and --model required for openai-compat backend")
-                messages = format_chat_prompt(sc.prompt)
+                active_pack = sc.domain_pack or domain_pack
+                messages = format_chat_prompt(
+                    sc.prompt, domain_pack=active_pack, tool_call_format=tool_call_format
+                )
                 done = False
                 reward = 0.0
                 info = {}
                 while not done:
-                    reply = _openai_compat_chat(
-                        messages, base_url=base_url, model=model, api_key_env=api_key_env
-                    )
+                    if backend == "hf-local" and local_gen is not None:
+                        reply = local_gen(messages)
+                    else:
+                        reply = _openai_compat_chat(
+                            messages, base_url=base_url, model=model, api_key_env=api_key_env
+                        )
                     messages.append({"role": "assistant", "content": reply})
-                    obs, reward, done, info = env.step(reply)
+                    last_obs, reward, done, info = env.step(reply)
                     if not done:
                         messages.append(
                             {
                                 "role": "tool",
-                                "content": format_tool_response(obs.get("tool_results", [])),
+                                "content": format_tool_response(last_obs.get("tool_results", [])),
                             }
                         )
             else:
@@ -144,24 +227,110 @@ def evaluate_scenarios(
                 exact_ones += 1
             if ver["stage1_schema_ok"]:
                 s1_passes += 1
+            else:
+                failure_mode_counts["schema_fail"] += 1
             if ver["passed_grounding"]:
                 s2_grounding_passes += 1
+            elif ver["stage1_schema_ok"]:
+                failure_mode_counts["grounding_fail"] += 1
             if ver["passed_compliance"]:
                 s2_compliance_passes += 1
+            elif ver["stage1_schema_ok"]:
+                failure_mode_counts["compliance_fail"] += 1
+
             if ver["stage3_status_reward"] > 0.0:
                 status_matches += 1
+            elif ver["stage1_schema_ok"] and ver["passed_grounding"] and ver["passed_compliance"]:
+                failure_mode_counts["status_mismatch"] += 1
+
             f1_scores.append(float(ver["stage3_f1_score"]))
             turns_list.append(int(traj["turns_used"]))
-            dup_counts.append(
+            dup_cnt = (
                 round(abs(float(ver["stage4_duplicate_penalty"])) / 0.05)
                 if ver["stage4_duplicate_penalty"] < 0
                 else 0
             )
-            if ver.get("parsed_report") is not None:
-                report_tokens.append(_estimate_tokens(json.dumps(ver["parsed_report"])))
+            dup_counts.append(dup_cnt)
+            if dup_cnt > 0:
+                failure_mode_counts["duplicate_tool_loop"] += 1
+            if last_obs.get("turn_limit_exceeded"):
+                turn_limit_exceeded_count += 1
+                failure_mode_counts["turn_limit_exceeded"] += 1
+            if ver["stage3_total"] > 0.0 and ver["stage4_coverage_reward"] < 0.20:
+                failure_mode_counts["incomplete_source_coverage"] += 1
+
+            parsed_report = ver.get("parsed_report")
+            pred_status = str(parsed_report["status"]) if parsed_report is not None else "NONE"
+            status_confusion[oracle.expected_status.value][pred_status] += 1
+
+            gt_codes = {c.value for c in oracle.expected_finding_codes}
+            pred_codes = (
+                {str(c) for c in parsed_report.get("finding_codes", [])}
+                if parsed_report is not None
+                else set()
+            )
+            if gt_codes - pred_codes:
+                failure_mode_counts["missing_finding_codes"] += 1
+            if pred_codes - gt_codes:
+                failure_mode_counts["spurious_finding_codes"] += 1
+
+            for code in gt_codes | pred_codes:
+                st = code_stats.setdefault(code, {"tp": 0, "fp": 0, "fn": 0})
+                if code in gt_codes and code in pred_codes:
+                    st["tp"] += 1
+                elif code in pred_codes:
+                    st["fp"] += 1
+                else:
+                    st["fn"] += 1
+
+            if parsed_report is not None:
+                report_tokens.append(_estimate_tokens(json.dumps(parsed_report)))
             by_category.setdefault(sc.category.value, []).append(reward)
+            for tag in sc.expected_trap_tags:
+                by_trap_tag.setdefault(tag, []).append(reward)
+
+            if failure_dump_jsonl is not None and reward < 1.0:
+                failure_records.append(
+                    {
+                        "seed": sc.seed,
+                        "scenario_id": sc.scenario_id,
+                        "category": sc.category.value,
+                        "variant_style": sc.variant_style,
+                        "trap_tags": list(sc.expected_trap_tags),
+                        "reward": reward,
+                        "turns_used": int(traj["turns_used"]),
+                        "expected_status": oracle.expected_status.value,
+                        "expected_finding_codes": sorted(gt_codes),
+                        "predicted_status": pred_status,
+                        "predicted_finding_codes": sorted(pred_codes),
+                        "failure_reasons": list(ver.get("failure_reasons", [])),
+                        "tool_calls": [tc["tool_name"] for tc in traj.get("tool_calls", [])],
+                    }
+                )
     finally:
         env.close()
+
+    if failure_dump_jsonl is not None:
+        failure_dump_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        failure_records.sort(key=lambda r: (float(r["reward"]), int(r["seed"])))
+        with failure_dump_jsonl.open("w", encoding="utf-8") as fh:
+            for item in failure_records[: max(0, max_failure_dumps)]:
+                fh.write(json.dumps(item) + "\n")
+
+    per_code_metrics: dict[str, dict[str, Any]] = {}
+    for code, counts in sorted(code_stats.items()):
+        tp, fp, fn = counts["tp"], counts["fp"], counts["fn"]
+        prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+        rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+        f1 = (2.0 * tp) / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0.0
+        per_code_metrics[code] = {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": round(prec, 6),
+            "recall": round(rec, 6),
+            "f1": round(f1, 6),
+        }
 
     n = max(1, len(scenarios))
     return {
@@ -173,6 +342,7 @@ def evaluate_scenarios(
         "stage2_grounding_rate": round(s2_grounding_passes / n, 6),
         "stage2_compliance_rate": round(s2_compliance_passes / n, 6),
         "status_accuracy": round(status_matches / n, 6),
+        "turn_limit_exceeded_rate": round(turn_limit_exceeded_count / n, 6),
         "mean_f1": round(mean(f1_scores), 6),
         "mean_turns": round(mean(turns_list), 3),
         "mean_duplicate_calls": round(mean(dup_counts), 4),
@@ -180,6 +350,12 @@ def evaluate_scenarios(
         "by_category_mean_reward": {
             cat: round(mean(vals), 6) for cat, vals in sorted(by_category.items())
         },
+        "by_trap_tag_mean_reward": {
+            tag: round(mean(vals), 6) for tag, vals in sorted(by_trap_tag.items())
+        },
+        "failure_mode_counts": failure_mode_counts,
+        "status_confusion_matrix": status_confusion,
+        "per_finding_code_metrics": per_code_metrics,
     }
 
 
@@ -366,13 +542,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-jsonl", type=Path, default=Path("data/eval_scenarios.jsonl"))
     parser.add_argument(
         "--backend",
-        choices=["oracle", "always-escalate", "openai-compat"],
+        choices=["oracle", "always-escalate", "openai-compat", "hf-local"],
         default="oracle",
     )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--base-url", type=str, default="")
     parser.add_argument("--model", type=str, default="")
+    parser.add_argument("--adapter-path", type=Path, default=None)
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY")
+    parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--failure-dump-jsonl", type=Path, default=None)
+    parser.add_argument("--max-failure-dumps", type=int, default=50)
+    parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--skip-gateway-matrix", action="store_true")
     return parser.parse_args(argv)
 
@@ -385,7 +567,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         scenarios = []
         for s in range(args.limit or 40):
-            b = build_world(100_000 + s)
+            b = build_world(100_000 + s, domain_pack=args.domain_pack)
             try:
                 _ = solve_world(b)
                 scenarios.append(b.scenario)
@@ -398,10 +580,19 @@ def main(argv: list[str] | None = None) -> None:
         base_url=args.base_url,
         model=args.model,
         api_key_env=args.api_key_env,
+        adapter_path=args.adapter_path,
+        domain_pack=args.domain_pack,
+        tool_call_format=args.tool_call_format,
+        failure_dump_jsonl=args.failure_dump_jsonl,
+        max_failure_dumps=args.max_failure_dumps,
     )
     if not args.skip_gateway_matrix:
         eval_summary["gateway_behavioral_eval"] = run_gateway_behavioral_eval()
-    print(json.dumps(eval_summary, indent=2))
+    rendered = json.dumps(eval_summary, indent=2)
+    if args.out_json is not None:
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
+        args.out_json.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
 
 
 if __name__ == "__main__":

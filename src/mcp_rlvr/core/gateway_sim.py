@@ -16,14 +16,14 @@ import json
 import re
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
 from mcp_rlvr.core.opa_policy import LocalOPAPolicy, PrincipalContext
 from mcp_rlvr.core.schemas import ToolResult
 from mcp_rlvr.domains.wealthtech.adapters.protocol import DataBackend, PIIContext
-from mcp_rlvr.domains.wealthtech.tools import TOOL_CATALOG
+from mcp_rlvr.domains.wealthtech.tools import TOOL_CATALOG, get_tool_catalog
 from mcp_rlvr.domains.wealthtech.tools.common import (
     UNTRUSTED_EXTERNAL_SYSTEMS,
     ConnectorRLSError,
@@ -63,6 +63,30 @@ _FINANCIAL_NUMERIC_KEYS: frozenset[str] = frozenset(
         "primary_age_years",
         "data_age_days",
         "days_ahead",
+        "total_unrealized_loss_usd",
+        "disallowed_loss_usd",
+        "unrealized_loss_usd",
+        "cost_basis",
+        "market_value",
+        "total_portfolio_usd",
+        "max_single_stock_pct",
+        "single_stock_cap_pct",
+        "max_sector_pct",
+        "sector_cap_pct",
+        "cash_balance_usd",
+        "cash_floor_usd",
+        "billable_aum_usd",
+        "contracted_annual_bps",
+        "expected_quarterly_fee_usd",
+        "billed_quarterly_fee_usd",
+        "fee_variance_usd",
+        "excluded_assets_billed_usd",
+        "adv_part2a_age_days",
+        "form_crs_age_days",
+        "days_from_reference",
+        "accounts_audited",
+        "primary_pct",
+        "contingent_pct",
     }
 )
 _WIRE_NUMERIC_KEYS: frozenset[str] = frozenset(
@@ -71,6 +95,20 @@ _WIRE_NUMERIC_KEYS: frozenset[str] = frozenset(
         "ytd_return_pct",
         "max_allocation_drift_pct",
         "net_cash_flows_usd",
+        "total_unrealized_loss_usd",
+        "total_portfolio_usd",
+        "max_single_stock_pct",
+        "single_stock_cap_pct",
+        "max_sector_pct",
+        "sector_cap_pct",
+        "cash_balance_usd",
+        "cash_floor_usd",
+        "billable_aum_usd",
+        "contracted_annual_bps",
+        "expected_quarterly_fee_usd",
+        "billed_quarterly_fee_usd",
+        "fee_variance_usd",
+        "excluded_assets_billed_usd",
     }
 )
 _PLAIN_DECIMAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -79,6 +117,7 @@ _NAME_REDACTION_EXEMPT_KEYS: frozenset[str] = frozenset(
 )
 _NON_PII_SCALAR_RE = re.compile(
     r"^(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?"
+    r"|20\d{2}-Q[1-4]|CURRENT|STALE|MISSING|ESTATE_REVIEW"
     r"|\*{4}\d{4}|\*{3}-\*{3}-\d{4}"
     r"|salesforce|orion|msgraph|zocks|composite|positive|negative|neutral|email|phone"
     r"|MTD|QTD|YTD|1Y|Normal|High|Not Started"
@@ -159,6 +198,7 @@ class GatewayMiddleware:
         hard_block_ipi_connectors: frozenset[str] | None = None,
         max_payload_bytes: int = 65_536,
         max_distinct_households: int = 10,
+        domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     ) -> None:
         self._authorized_household_id = authorized_household_id
         self._authorized_household_ids: set[str] = {authorized_household_id}
@@ -173,9 +213,13 @@ class GatewayMiddleware:
         self._max_payload_bytes = max_payload_bytes
         self._max_distinct_households = max_distinct_households
         self._seen_households: set[str] = set()
+        self._domain_pack = domain_pack
+        self._tool_catalog = get_tool_catalog(domain_pack)
+        self._allowed_tools = frozenset(self._tool_catalog.keys())
         self._opa = LocalOPAPolicy(
             hard_block_ipi_categories=hard_block_ipi_categories,
             hard_block_ipi_connectors=hard_block_ipi_connectors,
+            domain_pack=domain_pack,
         )
         self._pii_floor = DeterministicPIIFloor()
         self._name_replacements: list[tuple[re.Pattern[str], str]] = []
@@ -353,7 +397,7 @@ class GatewayMiddleware:
 
     def invoke(self, tool_name: str, arguments: dict[str, Any]) -> ToolResult:
         """Authorize, execute, scrub PII, sanitize IPI, and frame response."""
-        if tool_name not in ALLOWED_TOOLS:
+        if tool_name not in self._allowed_tools:
             return self._error_result(
                 tool_name=tool_name,
                 arguments=arguments,
@@ -362,7 +406,7 @@ class GatewayMiddleware:
                 message="Access denied by gateway authorization policy.",
             )
 
-        tool_meta = TOOL_CATALOG[tool_name]
+        tool_meta = self._tool_catalog[tool_name]
         target_system = str(tool_meta["target_system"])
 
         if self._opa_deny:

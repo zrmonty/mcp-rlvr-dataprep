@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
@@ -18,6 +19,11 @@ from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
 from mcp_rlvr.core.schemas import AuditReport, OracleSolution, ScenarioSpec
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
+from mcp_rlvr.domains.wealthtech.skinner import AdvisorLinguisticSkinner
+from mcp_rlvr.domains.wealthtech.skinner import (
+    OpenAICompatibleTextSkinner as _OpenAICompatibleTextSkinnerImpl,
+)
+from mcp_rlvr.domains.wealthtech.world import build_world
 
 
 class DatasetRecord(BaseModel):
@@ -58,25 +64,146 @@ class NoOpTextSkinner:
         return report
 
 
-class OpenAICompatibleTextSkinner:
-    """Stub Pass 2 LLM skinner targeting any OpenAI-compatible inference endpoint."""
+class OpenAICompatibleTextSkinner(_OpenAICompatibleTextSkinnerImpl):
+    """Pass 2 LLM skinner targeting any OpenAI-compatible inference endpoint."""
 
-    def __init__(self, *, base_url: str, model: str, api_key_env: str = "OPENAI_API_KEY") -> None:
-        self.base_url = base_url
-        self.model = model
-        self.api_key_env = api_key_env
 
-    def skin_prompt(self, prompt: str, *, seed: int) -> str:
-        del prompt, seed
-        raise NotImplementedError(
-            "OpenAICompatibleTextSkinner is a Phase 3 stub; supply an HTTP client in production."
+def _make_skinner(
+    skinner_name: Literal["noop", "advisor_diverse", "openai_compat"],
+    *,
+    style_mode: Literal["train_diverse", "ood"] = "train_diverse",
+    skinner: TextSkinner | None = None,
+    llm_base_url: str = "",
+    llm_model: str = "",
+) -> TextSkinner:
+    if skinner is not None:
+        return skinner
+    if skinner_name == "advisor_diverse":
+        return AdvisorLinguisticSkinner(style_mode=style_mode)
+    if skinner_name == "openai_compat":
+        if not llm_base_url or not llm_model:
+            raise ValueError("--llm-base-url and --llm-model are required for openai_compat.")
+        return OpenAICompatibleTextSkinner(base_url=llm_base_url, model=llm_model)
+    return NoOpTextSkinner()
+
+
+def _build_record_for_seed(
+    seed: int,
+    *,
+    split: str,
+    domain_pack: Literal["core_8", "ria_extended"],
+    compound_traps: bool,
+    ood_mode: bool,
+    active_skinner: TextSkinner,
+    env: MCPDataPrepEnv,
+) -> tuple[str, str, str]:
+    bundle = build_world(
+        seed,
+        domain_pack=domain_pack,
+        compound_traps=compound_traps,
+        ood_mode=ood_mode,
+    )
+    base_scenario = bundle.scenario
+    bundle.close()
+
+    _, _ = env.reset(base_scenario)
+    oracle = env.oracle
+    turns = oracle_action_turns(oracle)
+
+    skinned_prompt = active_skinner.skin_prompt(base_scenario.prompt, seed=seed)
+    messages: list[dict[str, str]] = format_chat_prompt(skinned_prompt, domain_pack=domain_pack)
+
+    # Pass 1: self-verify exact 1.0 score and capture multi-turn SFT messages
+    done = False
+    reward = 0.0
+    for turn_action in turns:
+        messages.append({"role": "assistant", "content": turn_action})
+        obs, reward, done, _ = env.step(turn_action)
+        if not done:
+            tool_text = format_tool_response(obs.get("tool_results", []))
+            messages.append({"role": "tool", "content": tool_text})
+
+    if not done or reward != 1.0:
+        raise RuntimeError(
+            f"Pass 1 oracle verification failed for seed={seed}: done={done}, reward={reward}"
         )
 
-    def skin_brief(self, report: AuditReport, *, seed: int) -> AuditReport:
-        del report, seed
-        raise NotImplementedError(
-            "OpenAICompatibleTextSkinner is a Phase 3 stub; supply an HTTP client in production."
-        )
+    # Pass 2: text skinning + invariance verification when prompt changed
+    skinned_scenario = base_scenario.model_copy(update={"prompt": skinned_prompt})
+    if skinned_prompt != base_scenario.prompt:
+        _, _ = env.reset(skinned_scenario)
+        if (
+            env.oracle.expected_status != oracle.expected_status
+            or env.oracle.expected_finding_codes != oracle.expected_finding_codes
+        ):
+            raise RuntimeError(f"Pass 2 skinner mutated oracle routing labels on seed={seed}")
+        done2 = False
+        reward2 = 0.0
+        for turn_action in oracle_action_turns(env.oracle):
+            _, reward2, done2, _ = env.step(turn_action)
+        if not done2 or reward2 != 1.0:
+            raise RuntimeError(
+                f"Pass 2 skinned oracle verification failed for seed={seed}: reward={reward2}"
+            )
+
+    skinned_report = active_skinner.skin_brief(oracle.reference_report, seed=seed)
+    if (
+        skinned_report.status != oracle.expected_status
+        or skinned_report.finding_codes != oracle.expected_finding_codes
+    ):
+        raise RuntimeError(f"Pass 2 skinner mutated oracle report labels on seed={seed}")
+
+    skinned_oracle = oracle.model_copy(update={"reference_report": skinned_report})
+    record = DatasetRecord(
+        seed=seed,
+        split=split,
+        scenario=skinned_scenario,
+        oracle=skinned_oracle,
+        reference_turns=turns,
+        prompt=messages[:2],
+        messages=messages,
+    )
+    return (
+        json.dumps(record.model_dump(mode="json")),
+        oracle.expected_status.value,
+        skinned_scenario.category.value,
+    )
+
+
+def _generate_chunk_worker(args: tuple[Any, ...]) -> list[tuple[str, str, str]]:
+    (
+        split,
+        seeds,
+        domain_pack,
+        compound_traps,
+        ood_mode,
+        skinner_name,
+        style_mode,
+        llm_base_url,
+        llm_model,
+    ) = args
+    active_skinner = _make_skinner(
+        skinner_name,
+        style_mode=style_mode,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
+    )
+    env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
+    try:
+        return [
+            _build_record_for_seed(
+                seed,
+                split=split,
+                domain_pack=domain_pack,
+                compound_traps=compound_traps,
+                ood_mode=ood_mode,
+                active_skinner=active_skinner,
+                env=env,
+            )
+            for seed in seeds
+        ]
+    finally:
+        env.close()
 
 
 def _generate_split(
@@ -86,66 +213,65 @@ def _generate_split(
     count: int,
     skinner: TextSkinner,
     output_path: Path,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    compound_traps: bool = False,
+    ood_mode: bool = False,
+    workers: int = 1,
+    skinner_name: Literal["noop", "advisor_diverse", "openai_compat"] = "noop",
+    style_mode: Literal["train_diverse", "ood"] = "train_diverse",
+    llm_base_url: str = "",
+    llm_model: str = "",
 ) -> dict[str, Any]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    env = MCPDataPrepEnv(max_turns=6)
     status_counts: dict[str, int] = {}
     category_counts: dict[str, int] = {}
+    seeds = [start_seed + offset for offset in range(count)]
 
-    try:
+    if workers > 1 and count >= 20 and type(skinner) in {NoOpTextSkinner, AdvisorLinguisticSkinner}:
+        chunk_size = max(1, (count + workers - 1) // workers)
+        chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
+        tasks = [
+            (
+                split,
+                chunk,
+                domain_pack,
+                compound_traps,
+                ood_mode,
+                skinner_name,
+                style_mode,
+                llm_base_url,
+                llm_model,
+            )
+            for chunk in chunks
+        ]
+        rows: list[tuple[str, str, str]] = []
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for chunk_rows in pool.map(_generate_chunk_worker, tasks):
+                rows.extend(chunk_rows)
         with output_path.open("w", encoding="utf-8") as fh:
-            for offset in range(count):
-                seed = start_seed + offset
-                _, _ = env.reset(seed)
-                oracle = env.oracle
-                turns = oracle_action_turns(oracle)
-
-                skinned_prompt = skinner.skin_prompt(env.scenario.prompt, seed=seed)
-                messages: list[dict[str, str]] = format_chat_prompt(skinned_prompt)
-
-                # Pass 1: self-verify exact 1.0 score and capture multi-turn SFT messages
-                done = False
-                reward = 0.0
-                for turn_action in turns:
-                    messages.append({"role": "assistant", "content": turn_action})
-                    obs, reward, done, _ = env.step(turn_action)
-                    if not done:
-                        tool_text = format_tool_response(obs.get("tool_results", []))
-                        messages.append({"role": "tool", "content": tool_text})
-
-                if not done or reward != 1.0:
-                    raise RuntimeError(
-                        f"Pass 1 oracle verification failed for seed={seed}: "
-                        f"done={done}, reward={reward}"
-                    )
-
-                # Pass 2: optional text skinning with invariance check
-                skinned_scenario = env.scenario.model_copy(update={"prompt": skinned_prompt})
-                skinned_report = skinner.skin_brief(oracle.reference_report, seed=seed)
-                if (
-                    skinned_report.status != oracle.expected_status
-                    or skinned_report.finding_codes != oracle.expected_finding_codes
-                ):
-                    raise RuntimeError(f"Pass 2 skinner mutated oracle labels on seed={seed}")
-
-                skinned_oracle = oracle.model_copy(update={"reference_report": skinned_report})
-                record = DatasetRecord(
-                    seed=seed,
-                    split=split,
-                    scenario=skinned_scenario,
-                    oracle=skinned_oracle,
-                    reference_turns=turns,
-                    prompt=messages[:2],
-                    messages=messages,
-                )
-                fh.write(json.dumps(record.model_dump(mode="json")) + "\n")
-
-                st = oracle.expected_status.value
-                cat = skinned_scenario.category.value
+            for line_json, st, cat in rows:
+                fh.write(line_json + "\n")
                 status_counts[st] = status_counts.get(st, 0) + 1
                 category_counts[cat] = category_counts.get(cat, 0) + 1
-    finally:
-        env.close()
+    else:
+        env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
+        try:
+            with output_path.open("w", encoding="utf-8") as fh:
+                for seed in seeds:
+                    line_json, st, cat = _build_record_for_seed(
+                        seed,
+                        split=split,
+                        domain_pack=domain_pack,
+                        compound_traps=compound_traps,
+                        ood_mode=ood_mode,
+                        active_skinner=skinner,
+                        env=env,
+                    )
+                    fh.write(line_json + "\n")
+                    status_counts[st] = status_counts.get(st, 0) + 1
+                    category_counts[cat] = category_counts.get(cat, 0) + 1
+        finally:
+            env.close()
 
     return {
         "split": split,
@@ -161,18 +287,39 @@ def generate_dataset(
     output_dir: Path,
     train_count: int = 3000,
     eval_count: int = 300,
+    ood_count: int = 0,
     base_seed: int = 0,
     eval_seed_offset: int = 100_000,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    compound_traps: bool = False,
     skinner: TextSkinner | None = None,
+    skinner_name: Literal["noop", "advisor_diverse", "openai_compat"] = "noop",
+    workers: int = 1,
+    llm_base_url: str = "",
+    llm_model: str = "",
 ) -> dict[str, Any]:
-    """Generate stratified train and held-out eval JSONL files."""
-    active_skinner = skinner or NoOpTextSkinner()
+    """Generate stratified train, in-distribution eval, and optional OOD eval JSONL files."""
+    active_skinner = _make_skinner(
+        skinner_name,
+        style_mode="train_diverse",
+        skinner=skinner,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
+    )
     train_summary = _generate_split(
         split="train",
         start_seed=base_seed,
         count=train_count,
         skinner=active_skinner,
         output_path=output_dir / "train_scenarios.jsonl",
+        domain_pack=domain_pack,
+        compound_traps=compound_traps,
+        ood_mode=False,
+        workers=workers,
+        skinner_name=skinner_name,
+        style_mode="train_diverse",
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
     )
     eval_summary = _generate_split(
         split="eval",
@@ -180,8 +327,43 @@ def generate_dataset(
         count=eval_count,
         skinner=active_skinner,
         output_path=output_dir / "eval_scenarios.jsonl",
+        domain_pack=domain_pack,
+        compound_traps=compound_traps,
+        ood_mode=False,
+        workers=workers,
+        skinner_name=skinner_name,
+        style_mode="train_diverse",
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
     )
-    return {"train": train_summary, "eval": eval_summary}
+    result: dict[str, Any] = {"train": train_summary, "eval": eval_summary}
+    if ood_count > 0:
+        ood_skinner_name: Literal["noop", "advisor_diverse", "openai_compat"] = (
+            "advisor_diverse" if skinner is None and skinner_name == "noop" else skinner_name
+        )
+        ood_skinner = _make_skinner(
+            ood_skinner_name,
+            style_mode="ood",
+            skinner=skinner,
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+        )
+        result["eval_ood"] = _generate_split(
+            split="eval_ood",
+            start_seed=base_seed + eval_seed_offset + 500_000,
+            count=ood_count,
+            skinner=ood_skinner,
+            output_path=output_dir / "eval_ood_scenarios.jsonl",
+            domain_pack=domain_pack,
+            compound_traps=True,
+            ood_mode=True,
+            workers=workers,
+            skinner_name=ood_skinner_name,
+            style_mode="ood",
+            llm_base_url=llm_base_url,
+            llm_model=llm_model,
+        )
+    return result
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -189,8 +371,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("data"))
     parser.add_argument("--train-count", type=int, default=3000)
     parser.add_argument("--eval-count", type=int, default=300)
+    parser.add_argument("--ood-count", type=int, default=0)
     parser.add_argument("--base-seed", type=int, default=0)
     parser.add_argument("--eval-seed-offset", type=int, default=100_000)
+    parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
+    parser.add_argument("--compound-traps", action="store_true")
+    parser.add_argument(
+        "--skinner", choices=["noop", "advisor_diverse", "openai_compat"], default="noop"
+    )
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--llm-base-url", type=str, default="")
+    parser.add_argument("--llm-model", type=str, default="")
     return parser.parse_args(argv)
 
 
@@ -201,8 +392,15 @@ def main(argv: list[str] | None = None) -> None:
         output_dir=args.output_dir,
         train_count=args.train_count,
         eval_count=args.eval_count,
+        ood_count=args.ood_count,
         base_seed=args.base_seed,
         eval_seed_offset=args.eval_seed_offset,
+        domain_pack=args.domain_pack,
+        compound_traps=args.compound_traps,
+        skinner_name=args.skinner,
+        workers=args.workers,
+        llm_base_url=args.llm_base_url,
+        llm_model=args.llm_model,
     )
     print(json.dumps(summary, indent=2))
 

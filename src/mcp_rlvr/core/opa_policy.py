@@ -1,4 +1,4 @@
-"""Pure-Python deterministic OPA Rego authorization & post-scan IPI policy engine.
+"""Pure-Python deterministic OPA authorization & post-scan IPI policy engine.
 
 Uses 100% synthetic RBAC group identifiers (Zero-PII / zero real tenant identifiers).
 """
@@ -11,12 +11,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from mcp_rlvr.domains.wealthtech.tools import TOOL_CATALOG
+from mcp_rlvr.domains.wealthtech.tools import TOOL_CATALOG, get_tool_catalog
 from mcp_rlvr.domains.wealthtech.tools.common import PolicyDeniedError
 
 ALL_TOOL_NAMES: frozenset[str] = frozenset(TOOL_CATALOG.keys())
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
     name for name, meta in TOOL_CATALOG.items() if meta.get("access_mode") != "write"
+)
+EXTENDED_RIA_TOOL_NAMES: frozenset[str] = frozenset(
+    name for name in get_tool_catalog("ria_extended") if name not in TOOL_CATALOG
 )
 
 # Synthetic RBAC groups for pilot, advisor, and compliance roles
@@ -24,6 +27,12 @@ GROUP_TOOLS: dict[str, frozenset[str]] = {
     "grp-pilot": ALL_TOOL_NAMES,
     "grp-advisors": READ_ONLY_TOOLS,
     "grp-compliance": frozenset({"get_household_brief"}),
+    "grp-unapproved": frozenset(),
+}
+EXTENDED_GROUP_TOOLS: dict[str, frozenset[str]] = {
+    "grp-pilot": ALL_TOOL_NAMES | EXTENDED_RIA_TOOL_NAMES,
+    "grp-advisors": READ_ONLY_TOOLS | EXTENDED_RIA_TOOL_NAMES,
+    "grp-compliance": frozenset({"get_household_brief", "get_reg_bi_adv_compliance"}),
     "grp-unapproved": frozenset(),
 }
 
@@ -57,7 +66,7 @@ _WILDCARD_RE = re.compile(r"[*%;]")
 
 
 class PrincipalContext(BaseModel):
-    """Caller identity & IdP/OIDC-style group/scope context evaluated by LocalOPAPolicy."""
+    """Caller identity & group/scope context evaluated by LocalOPAPolicy."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -79,16 +88,18 @@ class OPADecision:
 
 
 class LocalOPAPolicy:
-    """Fail-closed default-deny policy engine modeled on OPA Rego rules."""
+    """Fail-closed default-deny policy engine enforcing gateway authorization rules."""
 
     def __init__(
         self,
         *,
         hard_block_ipi_categories: frozenset[str] | None = None,
         hard_block_ipi_connectors: frozenset[str] | None = None,
+        domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     ) -> None:
         self._hard_block_categories = hard_block_ipi_categories or frozenset()
         self._hard_block_connectors = hard_block_ipi_connectors or frozenset()
+        self._group_tools = EXTENDED_GROUP_TOOLS if domain_pack == "ria_extended" else GROUP_TOOLS
 
     def allowed_tools_for(self, principal: PrincipalContext) -> tuple[str, ...]:
         """Compute context-narrowed, host-filtered tool set for ``principal``."""
@@ -97,7 +108,7 @@ class LocalOPAPolicy:
         denied_for_host = DENIED_TOOLS_BY_CLIENT.get(principal.client_app, frozenset())
         allowed: set[str] = set()
         for grp in principal.user_groups:
-            allowed.update(GROUP_TOOLS.get(grp, frozenset()))
+            allowed.update(self._group_tools.get(grp, frozenset()))
         return tuple(sorted(allowed - denied_for_host))
 
     @staticmethod

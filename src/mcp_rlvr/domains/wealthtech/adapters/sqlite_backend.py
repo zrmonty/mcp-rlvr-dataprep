@@ -387,3 +387,56 @@ class SQLiteDataBackend:
             "priority": str(payload["priority"]),
             "created_by_oid": advisor_oid,
         }
+
+    def get_beneficiary_records(self, household_id: str) -> list[dict[str, Any]]:
+        """Fetch ordered beneficiary and estate designation records for a household."""
+        rows = self._conn.execute(
+            """
+            SELECT record_id, household_id, account_id, account_registration,
+                   primary_beneficiary, contingent_beneficiary, primary_pct,
+                   contingent_pct, last_verified_date, estate_doc_status, notes
+            FROM crm_beneficiary_records
+            WHERE household_id = ?
+            ORDER BY account_id ASC, record_id ASC
+            """,
+            (household_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_fee_billing(self, household_id: str) -> dict[str, Any] | None:
+        """Fetch latest quarterly Orion advisory fee billing reconciliation record."""
+        row = self._conn.execute(
+            """
+            SELECT invoice_id, household_id, billing_quarter, billable_aum_usd,
+                   contracted_annual_bps, expected_quarterly_fee_usd,
+                   billed_quarterly_fee_usd, excluded_assets_billed_usd, as_of_date
+            FROM orion_fee_billing
+            WHERE household_id = ?
+            ORDER BY as_of_date DESC, invoice_id ASC
+            LIMIT 1
+            """,
+            (household_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_compliance_disclosures(self, household_id: str) -> dict[str, Any] | None:
+        """Fetch latest Form ADV Part 2A, Form CRS, and Reg BI disclosure record."""
+        row = self._conn.execute(
+            """
+            SELECT disclosure_id, household_id, adv_part2a_delivered_date,
+                   form_crs_delivered_date, reg_bi_rollover_documented,
+                   rollover_recommended, material_conflict_disclosed, as_of_date
+            FROM compliance_disclosures
+            WHERE household_id = ?
+            ORDER BY as_of_date DESC, disclosure_id ASC
+            LIMIT 1
+            """,
+            (household_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        record["reg_bi_rollover_documented"] = bool(record["reg_bi_rollover_documented"])
+        record["rollover_recommended"] = bool(record["rollover_recommended"])
+        record["material_conflict_disclosed"] = bool(record["material_conflict_disclosed"])
+        return record

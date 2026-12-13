@@ -71,7 +71,7 @@ class DataBackend(Protocol):
         """Return raw household PII tokens for GatewayMiddleware redaction."""
         ...
 
-    # Reference TOOL_CATALOG backend methods
+    # Production TOOL_CATALOG backend methods
     def resolve_households_by_name(self, household_name: str) -> list[dict[str, Any]]:
         """Return bounded ordered Salesforce household matches (up to 5) by name."""
         ...
@@ -104,4 +104,17 @@ class DataBackend(Protocol):
         reference_date: date,
     ) -> dict[str, Any]:
         """Persist a HITL-confirmed Salesforce follow-up Task for one household."""
+        ...
+
+    # Extended RIA domain pack backend methods (opt-in ria_extended)
+    def get_beneficiary_records(self, household_id: str) -> list[dict[str, Any]]:
+        """Fetch ordered beneficiary and estate designation records for a household."""
+        ...
+
+    def get_fee_billing(self, household_id: str) -> dict[str, Any] | None:
+        """Fetch latest quarterly Orion advisory fee billing reconciliation record."""
+        ...
+
+    def get_compliance_disclosures(self, household_id: str) -> dict[str, Any] | None:
+        """Fetch latest Form ADV Part 2A, Form CRS, and Reg BI disclosure record."""
         ...

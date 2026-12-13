@@ -149,6 +149,46 @@ CREATE TABLE IF NOT EXISTS msgraph_meetings (
     dial_in_pin TEXT NOT NULL,
     as_of_date TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS crm_beneficiary_records (
+    record_id TEXT PRIMARY KEY,
+    household_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    account_registration TEXT NOT NULL,
+    primary_beneficiary TEXT,
+    contingent_beneficiary TEXT,
+    primary_pct TEXT NOT NULL,
+    contingent_pct TEXT NOT NULL,
+    last_verified_date TEXT NOT NULL,
+    estate_doc_status TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    FOREIGN KEY (household_id) REFERENCES crm_households(household_id)
+);
+
+CREATE TABLE IF NOT EXISTS orion_fee_billing (
+    invoice_id TEXT PRIMARY KEY,
+    household_id TEXT NOT NULL,
+    billing_quarter TEXT NOT NULL,
+    billable_aum_usd TEXT NOT NULL,
+    contracted_annual_bps TEXT NOT NULL,
+    expected_quarterly_fee_usd TEXT NOT NULL,
+    billed_quarterly_fee_usd TEXT NOT NULL,
+    excluded_assets_billed_usd TEXT NOT NULL,
+    as_of_date TEXT NOT NULL,
+    FOREIGN KEY (household_id) REFERENCES crm_households(household_id)
+);
+
+CREATE TABLE IF NOT EXISTS compliance_disclosures (
+    disclosure_id TEXT PRIMARY KEY,
+    household_id TEXT NOT NULL,
+    adv_part2a_delivered_date TEXT NOT NULL,
+    form_crs_delivered_date TEXT NOT NULL,
+    reg_bi_rollover_documented INTEGER NOT NULL,
+    rollover_recommended INTEGER NOT NULL,
+    material_conflict_disclosed INTEGER NOT NULL,
+    as_of_date TEXT NOT NULL,
+    FOREIGN KEY (household_id) REFERENCES crm_households(household_id)
+);
 """
 
 

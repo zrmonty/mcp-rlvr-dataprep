@@ -21,10 +21,14 @@ class SFTWarmupConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_name: str = "ibm-granite/granite-4.2-8b-instruct"
+    training_mode: Literal["lora", "full"] = "lora"
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8"
+    tool_call_format: Literal["auto", "xml", "granite"] = "auto"
     max_seq_length: int = 8192
     per_device_train_batch_size: int = 4
     gradient_accumulation_steps: int = 4
     learning_rate: float = 2e-5
+    optim: str | None = None
     num_train_epochs: int = 1
     warmup_ratio: float = 0.05
     bf16: bool = True
@@ -86,12 +90,21 @@ def resolve_resume_checkpoint(
     return str(explicit)
 
 
-def build_sample_sft_messages(seed: int = 0) -> list[dict[str, str]]:
+def build_sample_sft_messages(
+    seed: int = 0,
+    *,
+    domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+) -> list[dict[str, str]]:
     """Build one verified multi-turn SFT conversation for CPU smoke validation."""
-    env = MCPDataPrepEnv(max_turns=6)
+    env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
     try:
         env.reset(seed)
-        messages = format_chat_prompt(env.scenario.prompt)
+        messages = format_chat_prompt(
+            env.scenario.prompt,
+            domain_pack=domain_pack,
+            tool_call_format=tool_call_format,
+        )
         for turn_action in oracle_action_turns(env.oracle):
             messages.append({"role": "assistant", "content": turn_action})
             obs, reward, done, _ = env.step(turn_action)
@@ -108,41 +121,64 @@ def build_sample_sft_messages(seed: int = 0) -> list[dict[str, str]]:
 
 def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[str, Any]:
     """Validate configuration or execute Unsloth + TRL SFTTrainer warmup."""
+    resolved_optim = config.optim or (
+        "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
+    )
     if dry_run:
-        sample = build_sample_sft_messages(seed=0)
+        sample_seed = 20 if config.domain_pack == "ria_extended" else 0
+        sample = build_sample_sft_messages(
+            seed=sample_seed,
+            domain_pack=config.domain_pack,
+            tool_call_format=config.tool_call_format,
+        )
         resolved_resume = resolve_resume_checkpoint(
             config.output_dir, config.resume_from_checkpoint, must_exist=False
         )
         return {
             "mode": "dry_run",
             "config": config.model_dump(mode="json"),
+            "resolved_optim": resolved_optim,
             "resolved_resume_checkpoint": resolved_resume,
             "sample_message_count": len(sample),
             "sample_roles": [m["role"] for m in sample],
         }
 
     # Lazy GPU / TRL imports so CPU validation and pytest never require CUDA.
+    import torch
     from datasets import load_dataset
     from trl import SFTConfig, SFTTrainer
-    from unsloth import FastLanguageModel
 
     resume_ckpt = resolve_resume_checkpoint(
         config.output_dir, config.resume_from_checkpoint, must_exist=True
     )
 
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=config.model_name,
-        max_seq_length=config.max_seq_length,
-        load_in_4bit=False,
-    )
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=config.lora_r,
-        lora_alpha=config.lora_alpha,
-        target_modules=config.lora_target_modules,
-        use_gradient_checkpointing="unsloth",
-        random_state=config.seed,
-    )
+    if config.training_mode == "full":
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+        if getattr(tokenizer, "pad_token_id", None) is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        model = AutoModelForCausalLM.from_pretrained(
+            config.model_name,
+            torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+        )
+        model.gradient_checkpointing_enable()
+    else:
+        from unsloth import FastLanguageModel
+
+        model, tokenizer = FastLanguageModel.from_pretrained(
+            model_name=config.model_name,
+            max_seq_length=config.max_seq_length,
+            load_in_4bit=False,
+        )
+        model = FastLanguageModel.get_peft_model(
+            model,
+            r=config.lora_r,
+            lora_alpha=config.lora_alpha,
+            target_modules=config.lora_target_modules,
+            use_gradient_checkpointing="unsloth",
+            random_state=config.seed,
+        )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
     sft_args = SFTConfig(
@@ -153,6 +189,7 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         num_train_epochs=config.num_train_epochs,
         warmup_ratio=config.warmup_ratio,
         bf16=config.bf16,
+        optim=resolved_optim,
         max_length=config.max_seq_length,
         assistant_only_loss=True,
         save_strategy=config.save_strategy,
@@ -173,6 +210,8 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
     tokenizer.save_pretrained(str(config.output_dir))
     return {
         "mode": "trained",
+        "training_mode": config.training_mode,
+        "domain_pack": config.domain_pack,
         "output_dir": str(config.output_dir),
         "resumed_from": resume_ckpt,
         "save_strategy": config.save_strategy,
@@ -181,9 +220,15 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="SFT warmup harness for IBM Granite 4.2 8B.")
+    parser = argparse.ArgumentParser(description="SFT warmup harness for 4B-8B SLMs.")
     parser.add_argument("--dry-run", action="store_true", help="Validate config without GPU.")
     parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b-instruct")
+    parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
+    parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--learning-rate", type=float, default=2e-5)
+    parser.add_argument("--num-train-epochs", type=int, default=1)
+    parser.add_argument("--optim", type=str, default=None)
     parser.add_argument("--train-jsonl", type=Path, default=Path("data/train_scenarios.jsonl"))
     parser.add_argument(
         "--output-dir", type=Path, default=Path("outputs/granite-4.2-8b-sft-warmup")
@@ -220,6 +265,12 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     cfg = SFTWarmupConfig(
         model_name=args.model_name,
+        training_mode=args.training_mode,
+        domain_pack=args.domain_pack,
+        tool_call_format=args.tool_call_format,
+        learning_rate=args.learning_rate,
+        num_train_epochs=args.num_train_epochs,
+        optim=args.optim,
         train_jsonl=args.train_jsonl,
         output_dir=args.output_dir,
         save_steps=args.save_steps,

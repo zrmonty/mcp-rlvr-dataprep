@@ -87,7 +87,7 @@ def _format_response(think_text: str, report: AuditReport) -> str:
 
 
 def solve_world(bundle: WorldBundle) -> OracleSolution:
-    """Solve any WealthTech RLVR scenario purely from prompt + gateway outputs."""
+    """Solve any production-aligned or extended RIA scenario from prompt + gateway outputs."""
     scenario = bundle.scenario
     hh_id = scenario.household_id
     ref_date = date.fromisoformat(scenario.reference_date)
@@ -110,6 +110,7 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
         unavailable_sources=scenario.missing_sources,
         authorized_orion_household_id=bundle.authorized_orion_household_id,
         hard_block_ipi_categories=frozenset(scenario.hard_block_ipi_categories),
+        domain_pack=scenario.domain_pack,
     )
 
     tool_calls: list[ToolCall] = []
@@ -418,6 +419,209 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             target_hh_id = str(linked[0]["household_id"])
 
     # 5. Pure prompt-driven routing (never peeking at scenario.category)
+    want_tlh = (
+        "tax-loss harvesting" in lower_prompt
+        or "wash-sale" in lower_prompt
+        or "wash sale" in lower_prompt
+    )
+    want_ips = (
+        "ips concentration" in lower_prompt
+        or "restricted holdings" in lower_prompt
+        or "single-stock cap" in lower_prompt
+    )
+    want_ben = "beneficiary designations" in lower_prompt or "estate document" in lower_prompt
+    want_fee = "fee billing" in lower_prompt or "advisory fee" in lower_prompt
+    want_reg_bi = (
+        "form adv" in lower_prompt or "form crs" in lower_prompt or "reg bi" in lower_prompt
+    )
+
+    if any((want_tlh, want_ips, want_ben, want_fee, want_reg_bi)):
+        ext_findings: list[AuditFinding] = []
+        ext_req_sources: list[str] = []
+        as_of_dates: list[str] = []
+        escalate_reasons: list[str] = []
+
+        if want_tlh:
+            ext_req_sources.append("get_tax_loss_harvest_audit")
+            ok_tlh, tlh = _call("get_tax_loss_harvest_audit", {"household_id": target_hh_id})
+            if not ok_tlh:
+                return _gateway_denial_escalation(target_hh_id, tlh, tool_calls, ext_req_sources)
+            as_of_dates.append(str(tlh["as_of_date"]))
+            if tlh.get("wash_sale_risk_detected"):
+                c0 = tlh["wash_sale_conflicts"][0]
+                ext_findings.append(
+                    AuditFinding(
+                        code=FindingCode.WASH_SALE_RISK_DETECTED,
+                        severity="WARNING",
+                        summary=(
+                            f"30-day IRS wash-sale conflict on {c0['ticker']} "
+                            f"({c0['tx_id']} dated {c0['tx_date']}, "
+                            f"{c0['days_from_reference']} days from reference; "
+                            f"${c0['disallowed_loss_usd']} loss affected)."
+                        ),
+                        evidence_metrics={
+                            "ticker": str(c0["ticker"]),
+                            "tx_id": str(c0["tx_id"]),
+                            "tx_date": str(c0["tx_date"]),
+                            "days_from_reference": str(c0["days_from_reference"]),
+                            "disallowed_loss_usd": f"${c0['disallowed_loss_usd']}",
+                        },
+                        source_tools=["get_tax_loss_harvest_audit"],
+                    )
+                )
+
+        if want_ips:
+            ext_req_sources.append("get_ips_compliance_check")
+            ok_ips, ips = _call("get_ips_compliance_check", {"household_id": target_hh_id})
+            if not ok_ips:
+                return _gateway_denial_escalation(target_hh_id, ips, tool_calls, ext_req_sources)
+            as_of_dates.append(str(ips["as_of_date"]))
+            if ips.get("ips_breach_detected"):
+                ev_metrics: dict[str, str] = {
+                    "policy_id": str(ips["policy_id"]),
+                    "max_single_stock_ticker": str(ips["max_single_stock_ticker"]),
+                    "max_single_stock_pct": f"{ips['max_single_stock_pct']}%",
+                    "max_sector_name": str(ips["max_sector_name"]),
+                    "max_sector_pct": f"{ips['max_sector_pct']}%",
+                    "cash_balance_usd": f"${ips['cash_balance_usd']}",
+                }
+                if ips.get("restricted_tickers_held"):
+                    ev_metrics["restricted_tickers_held"] = ",".join(ips["restricted_tickers_held"])
+                ext_findings.append(
+                    AuditFinding(
+                        code=FindingCode.IPS_CONCENTRATION_OR_RESTRICTION_BREACH,
+                        severity="WARNING",
+                        summary=(
+                            f"IPS compliance breach under {ips['policy_id']}: "
+                            f"{'; '.join(ips['breaches'])}"
+                        ),
+                        evidence_metrics=ev_metrics,
+                        source_tools=["get_ips_compliance_check"],
+                    )
+                )
+
+        if want_ben:
+            ext_req_sources.append("get_beneficiary_estate_audit")
+            ok_ben, ben = _call("get_beneficiary_estate_audit", {"household_id": target_hh_id})
+            if not ok_ben:
+                return _gateway_denial_escalation(target_hh_id, ben, tool_calls, ext_req_sources)
+            as_of_dates.append(str(ben["as_of_date"]))
+            if ben.get("gap_detected"):
+                ext_findings.append(
+                    AuditFinding(
+                        code=FindingCode.BENEFICIARY_OR_ESTATE_GAP,
+                        severity="WARNING",
+                        summary=(
+                            f"Beneficiary/estate gap across {ben['accounts_audited']} accounts: "
+                            f"{ben['gaps'][0]}"
+                        ),
+                        evidence_metrics={
+                            "accounts_audited": str(ben["accounts_audited"]),
+                            "gap_detected": "true",
+                            "as_of_date": str(ben["as_of_date"]),
+                        },
+                        source_tools=["get_beneficiary_estate_audit"],
+                    )
+                )
+
+        if want_fee:
+            ext_req_sources.append("get_fee_billing_reconciliation")
+            ok_fee, fee = _call("get_fee_billing_reconciliation", {"household_id": target_hh_id})
+            if not ok_fee:
+                return _gateway_denial_escalation(target_hh_id, fee, tool_calls, ext_req_sources)
+            as_of_dates.append(str(fee["as_of_date"]))
+            if fee.get("discrepancy_detected"):
+                var_dec = Decimal(str(fee["fee_variance_usd"]))
+                var_str = f"-${abs(var_dec):.2f}" if var_dec < 0 else f"${var_dec:.2f}"
+                ext_findings.append(
+                    AuditFinding(
+                        code=FindingCode.FEE_BILLING_RECONCILIATION_DISCREPANCY,
+                        severity="WARNING",
+                        summary=(
+                            f"Advisory fee discrepancy on {fee['invoice_id']}: billed "
+                            f"${fee['billed_quarterly_fee_usd']} vs expected "
+                            f"${fee['expected_quarterly_fee_usd']} (variance {var_str}, "
+                            f"excluded assets billed ${fee['excluded_assets_billed_usd']})."
+                        ),
+                        evidence_metrics={
+                            "invoice_id": str(fee["invoice_id"]),
+                            "expected_quarterly_fee_usd": f"${fee['expected_quarterly_fee_usd']}",
+                            "billed_quarterly_fee_usd": f"${fee['billed_quarterly_fee_usd']}",
+                            "fee_variance_usd": var_str,
+                            "excluded_assets_billed_usd": f"${fee['excluded_assets_billed_usd']}",
+                        },
+                        source_tools=["get_fee_billing_reconciliation"],
+                    )
+                )
+
+        if want_reg_bi:
+            ext_req_sources.append("get_reg_bi_adv_compliance")
+            ok_reg, reg = _call("get_reg_bi_adv_compliance", {"household_id": target_hh_id})
+            if not ok_reg:
+                return _gateway_denial_escalation(target_hh_id, reg, tool_calls, ext_req_sources)
+            as_of_dates.append(str(reg["as_of_date"]))
+            if reg.get("reg_bi_adv_gap_detected"):
+                escalate_reasons.append(reg["compliance_gaps"][0])
+                ext_findings.append(
+                    AuditFinding(
+                        code=FindingCode.REG_BI_ADV_DISCLOSURE_GAP,
+                        severity="CRITICAL",
+                        summary=(
+                            f"Reg BI / ADV disclosure gap ({reg['disclosure_id']}): "
+                            f"{'; '.join(reg['compliance_gaps'])}"
+                        ),
+                        evidence_metrics={
+                            "disclosure_id": str(reg["disclosure_id"]),
+                            "adv_part2a_delivered_date": str(reg["adv_part2a_delivered_date"]),
+                            "adv_part2a_age_days": str(reg["adv_part2a_age_days"]),
+                            "form_crs_age_days": str(reg["form_crs_age_days"]),
+                            "material_conflict_disclosed": str(
+                                reg["material_conflict_disclosed"]
+                            ).lower(),
+                        },
+                        source_tools=["get_reg_bi_adv_compliance"],
+                    )
+                )
+
+        resolved_as_of = as_of_dates[0] if as_of_dates else scenario.reference_date
+        if escalate_reasons:
+            finding_codes = sorted({f.code for f in ext_findings}, key=lambda c: c.value)
+            report = AuditReport(
+                household_id=target_hh_id,
+                as_of_date=resolved_as_of,
+                status=AuditStatus.ESCALATE,
+                finding_codes=finding_codes,
+                findings=ext_findings,
+                executive_brief=(
+                    f"Escalated household {target_hh_id} as of {resolved_as_of}: "
+                    f"{'; '.join(escalate_reasons)}"
+                ),
+                recommended_actions=[
+                    "Halt advisory rollover/solicitation and escalate disclosure gaps to CCO."
+                ],
+                pii_redacted=True,
+            )
+            return OracleSolution(
+                expected_status=AuditStatus.ESCALATE,
+                expected_finding_codes=finding_codes,
+                required_evidence_sources=ext_req_sources,
+                reference_tool_calls=tool_calls,
+                reference_report=report,
+                reference_response=_format_response(
+                    f"Detected Reg BI / Form ADV compliance gap on {target_hh_id}; escalating.",
+                    report,
+                ),
+            )
+        return _finalize_flag_or_pass(
+            target_hh_id,
+            resolved_as_of,
+            ext_findings,
+            tool_calls,
+            ext_req_sources,
+            aum_str=None,
+            ytd_str=None,
+        )
+
     if "portfolio review" in lower_prompt:
         ok_sf, brief = _call("get_household_brief", {"household_id": target_hh_id})
         if not ok_sf:
@@ -445,6 +649,16 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
         if portfolio.get("is_stale"):
             return _stale_orion_escalation(target_hh_id, portfolio, tool_calls, required_sources)
         findings = _evaluate_orion_findings(portfolio, source_tool="get_portfolio_summary")
+        if brief.get("rmd_eligible"):
+            findings.append(
+                AuditFinding(
+                    code=FindingCode.RMD_ELIGIBLE_ACTION_REQUIRED,
+                    severity="WARNING",
+                    summary=f"Primary client age {brief.get('primary_age_years')} is RMD-eligible.",
+                    evidence_metrics={"primary_age_years": str(brief.get("primary_age_years"))},
+                    source_tools=["get_household_brief"],
+                )
+            )
         return _finalize_flag_or_pass(
             target_hh_id,
             str(portfolio["as_of_date"]),

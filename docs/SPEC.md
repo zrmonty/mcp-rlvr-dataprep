@@ -106,9 +106,10 @@ Source staleness thresholds (`_STALE_DAYS`): `orion: 3`, `salesforce: 7`, `msgra
 | 4. Narrow Process | `rubric.py` | `-0.15` to `+0.20` | Gated on Stage 3 `> 0.0`: rewards querying required evidence sources (`+0.20`, with composite/atomic equivalence) and penalizes identical duplicate tool loops (`-0.05` each). |
 
 ## 5. Phase 3: Training, Evaluation & Sanitization Gate
-- `scripts/generate_dataset.py`: Offline two-pass generator producing 3,000 train and 300 held-out eval `scenarios.jsonl` records.
-- `scripts/train_sft.py`: Unsloth + TRL `SFTTrainer` warmup (`assistant_only_loss=True`) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
-- `scripts/train_grpo.py`: Multi-turn TRL `GRPOTrainer` + Unsloth training harness targeting **IBM Granite 4.2 8B** (`G=16` rollouts, Colab H100 80 GB) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
-- `scripts/eval_model.py`: Evaluates oracle / model backends over `eval_scenarios.jsonl` plus the deterministic 12-case 6-category behavioral gateway matrix.
+- `scripts/generate_dataset.py`: Offline two-pass generator producing 3,000 train and 300 held-out eval `scenarios.jsonl` records (and scalable to 20k–50k+ compound/diverse/OOD records with `--workers`, `--compound-traps`, `--skinner advisor_diverse`, `--ood-count`, `--domain-pack ria_extended`).
+- `scripts/train_sft.py`: Unsloth LoRA or full-parameter (`--training-mode lora|full`) TRL `SFTTrainer` warmup (`assistant_only_loss=True`) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
+- `scripts/train_grpo.py`: Batched multi-turn TRL `GRPOTrainer` + real token logprobs + Unsloth/HF training harness targeting **IBM Granite 4.2 8B** (`G=16` rollouts, Colab H100 80 GB) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
+- `scripts/eval_model.py`: Evaluates `oracle`, `always-escalate`, `openai-compat`, or `hf-local` backends with failure-mode diagnostics, status confusion matrix, per-finding-code F1, failed trajectory dumps, and the 12-case 6-category behavioral gateway matrix.
+- `docs/H100_TRAINING_PLAYBOOK.md`: Complete 4-stage 200 H100-hour scaling and model comparison runbook.
 - `adapters/`: Typed `DataBackend` Protocol with SQLite backend and integration stubs for PostgreSQL read-replica, Redis rolling 5-business-day lookahead cache, Salesforce FSC, and Orion Connect.
 - `tests/test_zero_leak_sanitization.py`: Enforces zero proprietary names, legacy internal error prefixes, internal filenames, GUIDs, local machine paths, or secret literals.

@@ -113,7 +113,9 @@ uv run python scripts/train_sft.py --dry-run
 uv run python scripts/train_grpo.py --dry-run
 ```
 
-For GPU training with the optional `train` extra (`uv sync --extra train`), `scripts/train_sft.py` runs `SFTTrainer` with `assistant_only_loss=True` so tool observation tokens stay masked from loss, and `scripts/train_grpo.py` connects `GRPOTrainer` to `MultiTurnRolloutRunner` (`max_turns=6`) and `verify_trajectory()`. Both training scripts save step checkpoints every 50 optimizer steps by default (`--save-steps 50`, configurable from 50 to 100 steps with `--save-total-limit 4`), and `--resume-from-checkpoint latest` picks up from the newest `checkpoint-*` directory if a Colab run resets.
+For GPU training with the optional `train` extra (`uv sync --extra train`), `scripts/train_sft.py` runs `SFTTrainer` with `assistant_only_loss=True` so tool observation tokens stay masked from loss, and `scripts/train_grpo.py` connects `GRPOTrainer` to batched `MultiTurnRolloutRunner` episodes (`max_turns=6`) with captured per-token logprobs and `verify_trajectory()`. Both training scripts save step checkpoints every 50 optimizer steps by default (`--save-steps 50`, configurable from 50 to 100 steps with `--save-total-limit 4`), and `--resume-from-checkpoint latest` picks up from the newest `checkpoint-*` directory if a Colab run resets.
+
+For larger training runs, the repo supports `--domain-pack ria_extended` (adding five read-only specialist tools covering wash-sale audits, IPS concentration caps, beneficiary checks, fee billing reconciliation, and Reg BI or Form ADV compliance across 19 finding codes), `--compound-traps` with `--skinner advisor_diverse` and `--ood-count` for multi-trap and out-of-distribution splits, `--training-mode full` for full-parameter fine-tuning alongside LoRA, and `--backend hf-local` failure diagnostics in `scripts/eval_model.py`. See [docs/H100_TRAINING_PLAYBOOK.md](docs/H100_TRAINING_PLAYBOOK.md) for the four-stage 200 H100-hour runbook.
 
 ## Repository Layout
 
@@ -124,24 +126,28 @@ mcp-rlvr-dataprep/
 ├── LICENSE                               # MIT License
 ├── Makefile                              # sync, lint, format, test, generate, eval, eval-bench
 ├── pyproject.toml                        # uv / hatchling config targeting Python 3.12+
-├── docs/SPEC.md                          # Detailed architecture, scenario distribution, and verifier spec
+├── docs/
+│   ├── SPEC.md                           # Architecture, scenario distribution, and verifier spec
+│   └── H100_TRAINING_PLAYBOOK.md         # 4-stage 200 H100-hour scaling and model comparison runbook
 ├── scripts/
-│   ├── generate_dataset.py               # Two-pass dataset generator (oracle + optional TextSkinner)
-│   ├── train_sft.py                      # Unsloth + TRL SFTTrainer warmup (assistant_only_loss=True)
-│   ├── train_grpo.py                     # Multi-turn GRPOTrainer + loss-masked rollout runner
-│   └── eval_model.py                     # Held-out RLVR eval + 12-case 6-category gateway matrix
+│   ├── generate_dataset.py               # Two-pass generator (core_8 or ria_extended, compound, OOD)
+│   ├── train_sft.py                      # LoRA or full-FT SFTTrainer warmup with step checkpoints
+│   ├── train_grpo.py                     # Batched multi-turn GRPOTrainer with real token logprobs
+│   └── eval_model.py                     # RLVR eval, failure diagnostics, and 12-case gateway matrix
 ├── src/mcp_rlvr/
 │   ├── core/                             # schemas.py, opa_policy.py, gateway_sim.py, env.py, prompts.py
 │   ├── domains/wealthtech/
 │   │   ├── db_schema.py                  # SQLite DDL storing monetary/pct columns as exact TEXT Decimals
-│   │   ├── world.py                      # Seeded SQLite :memory: generator (30/30/20/20 trap mix)
+│   │   ├── world.py                      # Seeded SQLite :memory: generator + compound & OOD worlds
+│   │   ├── skinner.py                    # Deterministic advisor shorthand/typo/OOD & LLM skinners
 │   │   ├── oracle.py                     # Deterministic Python Decimal solver
-│   │   ├── tools/                        # 8-tool TOOL_CATALOG, pii_guard.py, prompt_guard.py, allowlists
+│   │   ├── tools/                        # core 8 TOOL_CATALOG + opt-in 5 ria_extended tools
 │   │   └── adapters/                     # DataBackend Protocol + SQLite backend + integration stubs
 │   └── verifier/                         # schema_gate.py, grounding.py, compliance.py, rubric.py
 └── tests/
     ├── test_world_determinism.py         # Seed determinism and database isolation
-    ├── test_oracle_solvability.py        # 100 seeded episodes verified through the oracle
+    ├── test_oracle_solvability.py        # 100-seed oracle checks (core_8 and ria_extended)
+    ├── test_ria_scale_and_roadmap.py     # Extended RIA modules, compound/OOD split, batched GRPO, full FT
     ├── test_gateway_sim.py               # OPA RBAC, anti-bulk, PII masking, IPI blocks, HITL writes, wire parity
     ├── test_edge_cases.py                # Shuffled GRPO routing, Unicode SEC bypasses, budgets, RMD boundaries
     ├── test_reward_hacks.py              # Adversarial checks against verifier loopholes

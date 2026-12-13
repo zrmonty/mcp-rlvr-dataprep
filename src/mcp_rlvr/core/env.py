@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
-from typing import Any
+from typing import Any, Literal
 
 from mcp_rlvr.core.gateway_sim import GatewayMiddleware, dumps_gateway_json
 from mcp_rlvr.core.opa_policy import PrincipalContext
@@ -18,7 +18,7 @@ from mcp_rlvr.core.schemas import (
     VerificationResult,
 )
 from mcp_rlvr.domains.wealthtech.oracle import solve_world
-from mcp_rlvr.domains.wealthtech.tools import TOOL_CATALOG
+from mcp_rlvr.domains.wealthtech.tools import get_tool_catalog
 from mcp_rlvr.domains.wealthtech.world import WorldBundle, build_world
 from mcp_rlvr.verifier.rubric import verify_trajectory
 
@@ -37,8 +37,13 @@ _CODE_FENCE_RE = re.compile(
 class MCPDataPrepEnv:
     """Deterministic OpenEnv/TRL multi-turn environment wrapping GatewayMiddleware."""
 
-    def __init__(self, max_turns: int = 6) -> None:
+    def __init__(
+        self,
+        max_turns: int = 6,
+        domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    ) -> None:
         self.max_turns = max_turns
+        self.domain_pack = domain_pack
         self._bundle: WorldBundle | None = None
         self._gateway: GatewayMiddleware | None = None
         self._oracle: OracleSolution | None = None
@@ -73,7 +78,20 @@ class MCPDataPrepEnv:
         """Initialize an isolated episode from ``seed`` or ``ScenarioSpec``."""
         self.close()
         seed = scenario.seed if isinstance(scenario, ScenarioSpec) else (scenario or 0)
-        bundle = build_world(seed)
+        active_pack = (
+            scenario.domain_pack if isinstance(scenario, ScenarioSpec) else self.domain_pack
+        )
+        is_compound = isinstance(scenario, ScenarioSpec) and (
+            "COMPOUND_MULTI_TRAP" in scenario.expected_trap_tags
+        )
+        is_ood = isinstance(scenario, ScenarioSpec) and (scenario.variant_style == "ood")
+
+        bundle = build_world(
+            seed,
+            domain_pack=active_pack,
+            compound_traps=is_compound,
+            ood_mode=is_ood,
+        )
         if isinstance(scenario, ScenarioSpec):
             bundle.scenario = scenario
 
@@ -98,8 +116,14 @@ class MCPDataPrepEnv:
             unavailable_sources=sc.missing_sources,
             authorized_orion_household_id=bundle.authorized_orion_household_id,
             hard_block_ipi_categories=frozenset(sc.hard_block_ipi_categories),
+            domain_pack=active_pack,
         )
-        oracle_bundle = build_world(seed)
+        oracle_bundle = build_world(
+            seed,
+            domain_pack=active_pack,
+            compound_traps=is_compound,
+            ood_mode=is_ood,
+        )
         if isinstance(scenario, ScenarioSpec):
             oracle_bundle.scenario = scenario
         try:
@@ -116,7 +140,7 @@ class MCPDataPrepEnv:
                 "description": meta["description"],
                 "input_schema": meta["input_schema"],
             }
-            for name, meta in TOOL_CATALOG.items()
+            for name, meta in get_tool_catalog(active_pack).items()
         }
         obs = {
             "prompt": sc.prompt,

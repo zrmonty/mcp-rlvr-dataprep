@@ -202,3 +202,15 @@ class RedisLookaheadCacheAdapter:
         result = self._upstream.create_salesforce_task(payload, advisor_oid, reference_date)
         self.invalidate_household(str(payload["household_id"]))
         return result
+
+    def get_beneficiary_records(self, household_id: str) -> list[dict[str, Any]]:
+        """Delegate beneficiary & estate record lookup to upstream backend."""
+        return self._upstream.get_beneficiary_records(household_id)
+
+    def get_fee_billing(self, household_id: str) -> dict[str, Any] | None:
+        """Delegate quarterly advisory fee billing lookup to upstream backend."""
+        return self._upstream.get_fee_billing(household_id)
+
+    def get_compliance_disclosures(self, household_id: str) -> dict[str, Any] | None:
+        """Delegate Form ADV / CRS / Reg BI disclosure lookup to upstream backend."""
+        return self._upstream.get_compliance_disclosures(household_id)
