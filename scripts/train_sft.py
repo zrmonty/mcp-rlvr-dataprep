@@ -14,10 +14,16 @@ from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
 from mcp_rlvr.core.training_utils import (
     WallTimeGuard,
+    build_filtered_hf_config,
     build_transformers_wall_time_callback,
     configure_tokenizer_for_training,
     ensure_assistant_generation_tags,
+    from_pretrained_dtype_kwargs,
+    is_peft_adapter_dir,
     prepare_messages_for_tokenizer,
+    prepare_model_for_gradient_checkpointing,
+    read_adapter_base_model,
+    sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
 
@@ -32,8 +38,8 @@ class SFTWarmupConfig(BaseModel):
     domain_pack: Literal["core_8", "ria_extended"] = "core_8"
     tool_call_format: Literal["auto", "xml", "granite"] = "auto"
     max_seq_length: int = 8192
-    per_device_train_batch_size: int = 4
-    gradient_accumulation_steps: int = 4
+    per_device_train_batch_size: int = Field(default=4, ge=1)
+    gradient_accumulation_steps: int = Field(default=4, ge=1)
     learning_rate: float = 2e-5
     optim: str | None = None
     num_train_epochs: int = 1
@@ -161,15 +167,23 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         config.output_dir, config.resume_from_checkpoint, must_exist=True
     )
 
+    is_adapter = is_peft_adapter_dir(config.model_name)
+    dtype = torch.bfloat16 if config.bf16 else torch.float32
+
     if config.training_mode == "full":
+        if is_adapter:
+            raise ValueError(
+                f"Cannot run --training-mode full on LoRA adapter directory '{config.model_name}'. "
+                "Pass a base/merged model path or use --training-mode lora."
+            )
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(config.model_name)
         model = AutoModelForCausalLM.from_pretrained(
             config.model_name,
-            torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+            **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
         )
-        model.gradient_checkpointing_enable()
+        prepare_model_for_gradient_checkpointing(model, is_peft_base=False)
     else:
         loaded_with_unsloth = False
         if config.use_unsloth:
@@ -181,41 +195,83 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
                     max_seq_length=config.max_seq_length,
                     load_in_4bit=False,
                 )
-                model = FastLanguageModel.get_peft_model(
-                    model,
-                    r=config.lora_r,
-                    lora_alpha=config.lora_alpha,
-                    target_modules=config.lora_target_modules,
-                    use_gradient_checkpointing="unsloth",
-                    random_state=config.seed,
-                )
+                if not is_adapter and not hasattr(model, "peft_config"):
+                    model = FastLanguageModel.get_peft_model(
+                        model,
+                        r=config.lora_r,
+                        lora_alpha=config.lora_alpha,
+                        target_modules=config.lora_target_modules,
+                        use_gradient_checkpointing="unsloth",
+                        random_state=config.seed,
+                    )
+                else:
+                    for_training = getattr(FastLanguageModel, "for_training", None)
+                    if callable(for_training):
+                        for_training(model)
                 loaded_with_unsloth = True
-            except (ImportError, NotImplementedError, ValueError):
+            except (
+                ImportError,
+                NotImplementedError,
+                ValueError,
+                RuntimeError,
+                KeyError,
+                AttributeError,
+                TypeError,
+            ) as exc:
+                print(
+                    json.dumps(
+                        {
+                            "event": "unsloth_fallback",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    ),
+                    flush=True,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 loaded_with_unsloth = False
 
         if not loaded_with_unsloth:
-            from peft import LoraConfig, get_peft_model
+            from peft import LoraConfig, PeftModel, get_peft_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-            base_model = AutoModelForCausalLM.from_pretrained(
-                config.model_name,
-                torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
-            )
-            base_model.gradient_checkpointing_enable()
-            lora_cfg = LoraConfig(
-                r=config.lora_r,
-                lora_alpha=config.lora_alpha,
-                target_modules=config.lora_target_modules,
-                task_type="CAUSAL_LM",
-            )
-            model = get_peft_model(base_model, lora_cfg)
+            if is_adapter:
+                base_model_name = read_adapter_base_model(config.model_name)
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+                except (OSError, ValueError):
+                    tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    base_model_name,
+                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+                )
+                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+                model = PeftModel.from_pretrained(
+                    base_model,
+                    config.model_name,
+                    is_trainable=True,
+                )
+            else:
+                tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    config.model_name,
+                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+                )
+                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+                lora_cfg = LoraConfig(
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    task_type="CAUSAL_LM",
+                )
+                model = get_peft_model(base_model, lora_cfg)
 
     configure_tokenizer_for_training(
         tokenizer,
         padding_side="right",
         max_seq_length=config.max_seq_length,
     )
+    sync_model_pad_token_id(model, tokenizer)
     has_gen_tags = ensure_assistant_generation_tags(tokenizer)
     if not has_gen_tags:
         print(
@@ -237,23 +293,26 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         dataset = dataset.map(
             lambda row: {"messages": prepare_messages_for_tokenizer(row["messages"], tokenizer)}
         )
-    sft_args = SFTConfig(
-        output_dir=str(config.output_dir),
-        per_device_train_batch_size=config.per_device_train_batch_size,
-        gradient_accumulation_steps=config.gradient_accumulation_steps,
-        learning_rate=config.learning_rate,
-        num_train_epochs=config.num_train_epochs,
+    sft_args = build_filtered_hf_config(
+        SFTConfig,
+        {
+            "output_dir": str(config.output_dir),
+            "per_device_train_batch_size": config.per_device_train_batch_size,
+            "gradient_accumulation_steps": config.gradient_accumulation_steps,
+            "learning_rate": config.learning_rate,
+            "num_train_epochs": config.num_train_epochs,
+            "bf16": config.bf16,
+            "optim": resolved_optim,
+            "max_length": config.max_seq_length,
+            "assistant_only_loss": has_gen_tags,
+            "save_strategy": config.save_strategy,
+            "save_steps": config.save_steps,
+            "save_total_limit": config.save_total_limit,
+            "save_safetensors": config.save_safetensors,
+            "logging_steps": config.logging_steps,
+            "seed": config.seed,
+        },
         warmup_ratio=config.warmup_ratio,
-        bf16=config.bf16,
-        optim=resolved_optim,
-        max_length=config.max_seq_length,
-        assistant_only_loss=has_gen_tags,
-        save_strategy=config.save_strategy,
-        save_steps=config.save_steps,
-        save_total_limit=config.save_total_limit,
-        save_safetensors=config.save_safetensors,
-        logging_steps=config.logging_steps,
-        seed=config.seed,
     )
     wall_guard = (
         WallTimeGuard(config.max_wall_time_hours)
@@ -291,6 +350,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--per-device-train-batch-size", type=int, default=4)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=2e-5)
     parser.add_argument("--num-train-epochs", type=int, default=1)
     parser.add_argument("--optim", type=str, default=None)
@@ -344,6 +405,8 @@ def main(argv: list[str] | None = None) -> None:
         training_mode=args.training_mode,
         domain_pack=args.domain_pack,
         tool_call_format=args.tool_call_format,
+        per_device_train_batch_size=args.per_device_train_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
         num_train_epochs=args.num_train_epochs,
         optim=args.optim,

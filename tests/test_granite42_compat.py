@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+from pydantic import ValidationError
+
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import build_system_prompt
 from mcp_rlvr.core.training_utils import (
+    apply_chat_template_compat,
+    build_filtered_hf_config,
     configure_tokenizer_for_training,
     ensure_assistant_generation_tags,
+    from_pretrained_dtype_kwargs,
+    is_peft_adapter_dir,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
+    prepare_model_for_gradient_checkpointing,
+    read_adapter_base_model,
     reconstruct_openai_compat_reply,
+    resolve_model_device,
+    sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
@@ -472,3 +485,325 @@ def test_pyproject_requires_transformers_457_for_granite42() -> None:
     """Verify optional [train] dependency pins transformers>=4.57.1 for Granite 4.2."""
     pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
     assert "transformers>=4.57.1" in pyproject
+
+
+def test_peft_adapter_dir_detection_and_base_model_resolution(tmp_path: Path) -> None:
+    """Verify local PEFT adapter dirs are distinguished from full/merged model dirs and Hub IDs."""
+    adapter_dir = tmp_path / "sft-adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "ibm-granite/granite-4.2-8b"}),
+        encoding="utf-8",
+    )
+    assert is_peft_adapter_dir(adapter_dir) is True
+    assert read_adapter_base_model(adapter_dir) == "ibm-granite/granite-4.2-8b"
+
+    # Merged directory containing config.json is NOT treated as an adapter-only dir
+    merged_dir = tmp_path / "merged-model"
+    merged_dir.mkdir()
+    (merged_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (merged_dir / "config.json").write_text("{}", encoding="utf-8")
+    assert is_peft_adapter_dir(merged_dir) is False
+
+    # HF repo IDs are not local adapter dirs
+    assert is_peft_adapter_dir("ibm-granite/granite-4.2-8b") is False
+
+    # Missing base_model_name_or_path raises clear ValueError
+    broken_dir = tmp_path / "broken-adapter"
+    broken_dir.mkdir()
+    (broken_dir / "adapter_config.json").write_text(json.dumps({}), encoding="utf-8")
+    with pytest.raises(ValueError, match="base_model_name_or_path"):
+        read_adapter_base_model(broken_dir)
+
+
+def test_prepare_model_for_gradient_checkpointing_pad_sync_and_device_utils() -> None:
+    """Verify non-reentrant GC, input grads for PEFT, pad sync, device lookup, and dtype kwargs."""
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(use_cache=True, pad_token_id=100257)
+            self.generation_config = SimpleNamespace(pad_token_id=100257)
+            self.gc_kwargs: dict[str, Any] | None = None
+            self.input_grads_enabled = False
+
+        def gradient_checkpointing_enable(
+            self, gradient_checkpointing_kwargs: dict[str, Any] | None = None
+        ) -> None:
+            self.gc_kwargs = gradient_checkpointing_kwargs
+
+        def enable_input_require_grads(self) -> None:
+            self.input_grads_enabled = True
+
+        def parameters(self) -> Any:
+            yield SimpleNamespace(device="cuda:0")
+
+    peft_base = _FakeModel()
+    prepare_model_for_gradient_checkpointing(peft_base, is_peft_base=True)
+    assert peft_base.config.use_cache is False
+    assert peft_base.gc_kwargs == {"use_reentrant": False}
+    assert peft_base.input_grads_enabled is True
+
+    full_model = _FakeModel()
+    prepare_model_for_gradient_checkpointing(full_model, is_peft_base=False)
+    assert full_model.config.use_cache is False
+    assert full_model.gc_kwargs == {"use_reentrant": False}
+    assert full_model.input_grads_enabled is False
+
+    sync_model_pad_token_id(peft_base, SimpleNamespace(pad_token_id=100261))
+    assert peft_base.config.pad_token_id == 100261
+    assert peft_base.generation_config.pad_token_id == 100261
+
+    assert resolve_model_device(peft_base) == "cuda:0"
+    assert resolve_model_device(SimpleNamespace(device="cuda:1")) == "cuda:1"
+    assert resolve_model_device(SimpleNamespace()) == "cpu"
+
+    def _v5_loader(name: str, *, dtype: Any = None) -> None:
+        del name, dtype
+
+    def _v4_loader(name: str, *, torch_dtype: Any = None) -> None:
+        del name, torch_dtype
+
+    assert from_pretrained_dtype_kwargs(_v5_loader, "bf16") == {"dtype": "bf16"}
+    assert from_pretrained_dtype_kwargs(_v4_loader, "bf16") == {"torch_dtype": "bf16"}
+
+
+def test_transformers_v5_batch_encoding_and_filtered_hf_config() -> None:
+    """Verify transformers>=5.x BatchEncoding unwrap and v4/v5 + TRL 1.20 config filtering."""
+
+    class _V5Tokenizer:
+        chat_template = "{{ messages }}"
+        seen_return_dict: bool | None = None
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = True,
+            add_generation_prompt: bool = True,
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            del messages, tokenize, add_generation_prompt, kwargs
+            self.seen_return_dict = return_dict
+            return [101, 102, 103] if not return_dict else {"input_ids": [101, 102, 103]}
+
+    v5_tok = _V5Tokenizer()
+    assert apply_chat_template_compat(v5_tok, [{"role": "user", "content": "hi"}]) == [
+        101,
+        102,
+        103,
+    ]
+    assert v5_tok.seen_return_dict is False
+
+    # Even if a custom tokenizer ignores return_dict and returns a Mapping, unwrap input_ids
+    class _AlwaysMappingTokenizer:
+        chat_template = "{{ messages }}"
+
+        def apply_chat_template(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+            del messages, kwargs
+            return {"input_ids": [7, 8, 9], "attention_mask": [1, 1, 1]}
+
+    assert apply_chat_template_compat(
+        _AlwaysMappingTokenizer(), [{"role": "user", "content": "hi"}]
+    ) == [7, 8, 9]
+
+    @dataclasses.dataclass
+    class _V5Trl120Config:
+        output_dir: str
+        warmup_steps: float = 0.0
+        max_completion_length: int = 512
+
+    @dataclasses.dataclass
+    class _V4LegacyConfig:
+        output_dir: str
+        warmup_ratio: float = 0.0
+        save_safetensors: bool = True
+        max_prompt_length: int = 1024
+
+    v5_cfg = build_filtered_hf_config(
+        _V5Trl120Config,
+        {
+            "output_dir": "out",
+            "save_safetensors": True,
+            "max_prompt_length": 2048,
+            "max_completion_length": 4096,
+        },
+        warmup_ratio=0.05,
+    )
+    assert v5_cfg.warmup_steps == 0.05
+    assert v5_cfg.max_completion_length == 4096
+
+    v4_cfg = build_filtered_hf_config(
+        _V4LegacyConfig,
+        {
+            "output_dir": "out",
+            "save_safetensors": True,
+            "max_prompt_length": 2048,
+        },
+        warmup_ratio=0.05,
+    )
+    assert v4_cfg.warmup_ratio == 0.05
+    assert v4_cfg.save_safetensors is True
+    assert v4_cfg.max_prompt_length == 2048
+
+
+def test_grpo_rollout_env_mask_length_caps_empty_guard_unwrap_and_chatml_string() -> None:
+    """Verify env_mask, unwrap_model, ChatML string prompt, empty guard, and length cap."""
+    bundle = build_world(5, domain_pack="core_8")
+    try:
+        scenario = bundle.scenario
+    finally:
+        bundle.close()
+
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        chat_template = _GRANITE42_TEMPLATE_EXCERPT
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [10 + b for b in text.encode("utf-8")]
+
+        def decode(self, tokens: Any, skip_special_tokens: bool = True) -> str:
+            toks = [int(t) for t in tokens]
+            if skip_special_tokens:
+                toks = [t for t in toks if t not in {0, 2}]
+            return bytes(t - 10 for t in toks).decode("utf-8", errors="ignore")
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = True,
+            add_generation_prompt: bool = True,
+            return_dict: bool = True,
+        ) -> Any:
+            del tokenize, add_generation_prompt
+            ids = self.encode(messages[-1]["content"])
+            return {"input_ids": ids} if return_dict else ids
+
+    tok = _MiniTok()
+
+    # Case 1: Empty generation + pre-templated ChatML string + Accelerate unwrap_model
+    class _EmptyGenModel:
+        device = "cpu"
+
+        def generate(
+            self,
+            *,
+            input_ids: Any,
+            attention_mask: Any = None,
+            max_new_tokens: int = 16,
+            do_sample: bool = True,
+            temperature: float = 1.0,
+            pad_token_id: int = 0,
+            output_scores: bool = False,
+            return_dict_in_generate: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            del attention_mask, max_new_tokens, do_sample, temperature, pad_token_id
+            del output_scores, return_dict_in_generate, use_cache
+            rows = list(input_ids)
+            return SimpleNamespace(sequences=rows, scores=())
+
+    inner_empty = _EmptyGenModel()
+    unwrapped_calls: list[Any] = []
+    wrapped_trainer = SimpleNamespace(
+        model=SimpleNamespace(module=inner_empty),
+        accelerator=SimpleNamespace(
+            unwrap_model=lambda m: unwrapped_calls.append(m) or m.module,
+        ),
+    )
+    chatml_prompt = (
+        f"<|im_start|>system\nRules.<|im_end|>\n"
+        f"<|im_start|>user\n{scenario.prompt}<|im_end|>\n"
+        f"<|im_start|>assistant\n<think>\n"
+    )
+    rollout_empty = build_trl_rollout_func(
+        tok,
+        max_turns=1,
+        max_completion_length=32,
+        rollout_batch_size=2,
+        domain_pack="core_8",
+        scenario_lookup={scenario.prompt: scenario},
+    )
+    out_empty = rollout_empty([chatml_prompt], wrapped_trainer)
+    assert len(unwrapped_calls) == 1
+    assert out_empty["env_mask"] == out_empty["completion_mask"]
+    assert out_empty["completion_ids"] == [[2]]
+    assert out_empty["env_mask"] == [[0]]
+    assert out_empty["logprobs"] == [[0.0]]
+
+    # Case 2: Over-length completion is synchronously capped at max_completion_length
+    class _LongGenModel:
+        device = "cpu"
+        calls = 0
+
+        def generate(
+            self,
+            *,
+            input_ids: Any,
+            attention_mask: Any = None,
+            max_new_tokens: int = 64,
+            do_sample: bool = True,
+            temperature: float = 1.0,
+            pad_token_id: int = 0,
+            output_scores: bool = False,
+            return_dict_in_generate: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            del attention_mask, max_new_tokens, do_sample, temperature, pad_token_id
+            del output_scores, return_dict_in_generate, use_cache
+            self.calls += 1
+            gen_toks = [*tok.encode("A" * 50), 2]
+            rows = list(input_ids)
+            scores = []
+            for t in gen_toks:
+                row_logits = [-4.0] * 300
+                row_logits[t] = 2.0
+                scores.append([row_logits])
+            return SimpleNamespace(sequences=[[*rows[0], *gen_toks]], scores=tuple(scores))
+
+    long_model = _LongGenModel()
+    rollout_capped = build_trl_rollout_func(
+        tok,
+        max_turns=6,
+        max_completion_length=20,
+        rollout_batch_size=2,
+        domain_pack="core_8",
+        scenario_lookup={scenario.prompt: scenario},
+    )
+    out_capped = rollout_capped([chatml_prompt], SimpleNamespace(model=long_model))
+    assert long_model.calls == 1
+    assert len(out_capped["completion_ids"][0]) == 20
+    assert len(out_capped["env_mask"][0]) == 20
+    assert len(out_capped["completion_mask"][0]) == 20
+    assert len(out_capped["logprobs"][0]) == 20
+    assert out_capped["env_mask"] == out_capped["completion_mask"]
+
+
+def test_grpo_config_vram_defaults_cli_flags_and_divisibility_validator() -> None:
+    """Verify H100 VRAM-safe GRPO batch defaults, CLI flags, and num_generations divisibility."""
+    cfg = GRPOTrainingConfig()
+    assert cfg.per_device_train_batch_size == 2
+    assert cfg.gradient_accumulation_steps == 8
+    assert cfg.per_device_train_batch_size * cfg.gradient_accumulation_steps == 16
+
+    with pytest.raises(ValidationError, match="must be divisible by num_generations"):
+        GRPOTrainingConfig(
+            per_device_train_batch_size=2,
+            gradient_accumulation_steps=4,
+            num_generations=16,
+        )
+
+    sft_ns = parse_sft_args(
+        ["--per-device-train-batch-size", "2", "--gradient-accumulation-steps", "8"]
+    )
+    assert sft_ns.per_device_train_batch_size == 2
+    assert sft_ns.gradient_accumulation_steps == 8
+
+    grpo_ns = parse_grpo_args(
+        ["--per-device-train-batch-size", "1", "--gradient-accumulation-steps", "16"]
+    )
+    assert grpo_ns.per_device_train_batch_size == 1
+    assert grpo_ns.gradient_accumulation_steps == 16

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 _GEN_TAG_RE = re.compile(r"\{%-?\s*generation\b")
@@ -243,6 +245,8 @@ def apply_chat_template_compat(
     try:
         params = inspect.signature(tokenizer.apply_chat_template).parameters
         has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if tokenize and "return_dict" in params:
+            kwargs["return_dict"] = False
         if "enable_thinking" in params or has_var_kw:
             kwargs["enable_thinking"] = True
         if "low_effort" in params or has_var_kw:
@@ -250,7 +254,125 @@ def apply_chat_template_compat(
     except (TypeError, ValueError):
         pass
 
-    return tokenizer.apply_chat_template(prepared, **kwargs)
+    result = tokenizer.apply_chat_template(prepared, **kwargs)
+    if tokenize and isinstance(result, Mapping) and "input_ids" in result:
+        result = result["input_ids"]
+    return result
+
+
+def is_peft_adapter_dir(model_name_or_path: str | Path) -> bool:
+    """Return True when ``model_name_or_path`` is a local PEFT adapter-only directory."""
+    p = Path(model_name_or_path)
+    return (
+        p.is_dir() and (p / "adapter_config.json").is_file() and not (p / "config.json").is_file()
+    )
+
+
+def read_adapter_base_model(adapter_dir: str | Path) -> str:
+    """Read ``base_model_name_or_path`` from ``adapter_config.json`` in ``adapter_dir``."""
+    cfg_path = Path(adapter_dir) / "adapter_config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    base = data.get("base_model_name_or_path")
+    if not isinstance(base, str) or not base.strip():
+        raise ValueError(
+            f"adapter_config.json in {adapter_dir} is missing base_model_name_or_path."
+        )
+    return base.strip()
+
+
+def prepare_model_for_gradient_checkpointing(model: Any, *, is_peft_base: bool = False) -> None:
+    """Configure gradient checkpointing safely for full FT or frozen-base PEFT training."""
+    model_cfg = getattr(model, "config", None)
+    if model_cfg is not None and hasattr(model_cfg, "use_cache"):
+        model_cfg.use_cache = False
+
+    gc_enable = getattr(model, "gradient_checkpointing_enable", None)
+    if callable(gc_enable):
+        try:
+            gc_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            gc_enable()
+
+    if is_peft_base:
+        enable_inputs = getattr(model, "enable_input_require_grads", None)
+        if callable(enable_inputs):
+            enable_inputs()
+
+
+def sync_model_pad_token_id(model: Any, tokenizer: Any) -> None:
+    """Align model config and generation_config pad_token_id with tokenizer.pad_token_id."""
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        return
+    pad_int = int(pad_id)
+    model_cfg = getattr(model, "config", None)
+    if model_cfg is not None:
+        model_cfg.pad_token_id = pad_int
+    gen_cfg = getattr(model, "generation_config", None)
+    if gen_cfg is not None:
+        gen_cfg.pad_token_id = pad_int
+
+
+def resolve_model_device(model: Any) -> Any:
+    """Resolve model device safely across plain, PEFT, and unwrapped Accelerate models."""
+    dev = getattr(model, "device", None)
+    if dev is not None:
+        return dev
+    params_fn = getattr(model, "parameters", None)
+    if callable(params_fn):
+        first_param = next(iter(params_fn()), None)
+        if first_param is not None and hasattr(first_param, "device"):
+            return first_param.device
+    return "cpu"
+
+
+def from_pretrained_dtype_kwargs(loader: Any, dtype: Any) -> dict[str, Any]:
+    """Return ``dtype`` on transformers>=4.56/5.x loaders or ``torch_dtype`` on older loaders."""
+    try:
+        params = inspect.signature(loader).parameters
+    except (TypeError, ValueError):
+        return {"torch_dtype": dtype}
+    if "dtype" in params:
+        return {"dtype": dtype}
+    return {"torch_dtype": dtype}
+
+
+def build_filtered_hf_config(
+    config_cls: type[Any],
+    kwargs: dict[str, Any],
+    *,
+    warmup_ratio: float | None = None,
+) -> Any:
+    """Instantiate an HF/TRL config across transformers 4.x/5.x and trl 0.24..1.x API changes."""
+    accepted: set[str] = set()
+    is_dc = dataclasses.is_dataclass(config_cls)
+    if is_dc:
+        accepted.update(f.name for f in dataclasses.fields(config_cls) if f.init)
+
+    accepts_var_kw = False
+    try:
+        params = inspect.signature(config_cls.__init__).parameters
+        for name, param in params.items():
+            if name == "self":
+                continue
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                if not is_dc:
+                    accepts_var_kw = True
+            else:
+                accepted.add(name)
+    except (TypeError, ValueError):
+        pass
+
+    filtered = dict(kwargs)
+    if warmup_ratio is not None:
+        if accepts_var_kw or "warmup_ratio" in accepted:
+            filtered["warmup_ratio"] = warmup_ratio
+        elif "warmup_steps" in accepted:
+            filtered["warmup_steps"] = warmup_ratio
+
+    if accepted and not accepts_var_kw:
+        filtered = {k: v for k, v in filtered.items() if k in accepted}
+    return config_cls(**filtered)
 
 
 def reconstruct_openai_compat_reply(message: dict[str, Any]) -> str:

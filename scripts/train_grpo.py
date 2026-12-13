@@ -8,12 +8,12 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import build_system_prompt, format_chat_prompt, format_tool_response
@@ -21,10 +21,17 @@ from mcp_rlvr.core.schemas import ScenarioSpec
 from mcp_rlvr.core.training_utils import (
     WallTimeGuard,
     apply_chat_template_compat,
+    build_filtered_hf_config,
     build_transformers_wall_time_callback,
     configure_tokenizer_for_training,
+    from_pretrained_dtype_kwargs,
+    is_peft_adapter_dir,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
+    prepare_model_for_gradient_checkpointing,
+    read_adapter_base_model,
+    resolve_model_device,
+    sync_model_pad_token_id,
 )
 
 
@@ -48,8 +55,8 @@ class GRPOTrainingConfig(BaseModel):
     max_seq_length: int = 8192
     max_prompt_length: int = 2048
     max_completion_length: int = 4096
-    per_device_train_batch_size: int = 4
-    gradient_accumulation_steps: int = 4
+    per_device_train_batch_size: int = Field(default=2, ge=1)
+    gradient_accumulation_steps: int = Field(default=8, ge=1)
     learning_rate: float = 5e-6
     optim: str | None = None
     num_train_epochs: int = 1
@@ -78,6 +85,17 @@ class GRPOTrainingConfig(BaseModel):
     resume_from_checkpoint: str | None = None
     max_wall_time_hours: float | None = Field(default=None, gt=0.0, le=168.0)
     seed: int = 42
+
+    @model_validator(mode="after")
+    def _validate_generation_batch_divisibility(self) -> GRPOTrainingConfig:
+        eff_batch = self.per_device_train_batch_size * self.gradient_accumulation_steps
+        if eff_batch % self.num_generations != 0:
+            raise ValueError(
+                f"per_device_train_batch_size ({self.per_device_train_batch_size}) * "
+                f"gradient_accumulation_steps ({self.gradient_accumulation_steps}) = {eff_batch} "
+                f"must be divisible by num_generations ({self.num_generations})."
+            )
+        return self
 
 
 _CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
@@ -242,6 +260,7 @@ def rlvr_reward_func(
 
 
 _PROMPT_HH_RE = re.compile(r"\bHH-(\d+)\b")
+_CHATML_USER_BLOCK_RE = re.compile(r"<\|im_start\|>user\n(.*?)(?:<\|im_end\|>|\Z)", re.DOTALL)
 
 
 def load_scenario_lookup(jsonl_path: Path) -> dict[str, ScenarioSpec]:
@@ -265,6 +284,10 @@ def _extract_user_prompt_text(prompt_msgs: Any) -> str:
         for msg in reversed(prompt_msgs):
             if isinstance(msg, dict) and "content" in msg:
                 return str(msg["content"])
+    if isinstance(prompt_msgs, str) and "<|im_start|>user\n" in prompt_msgs:
+        matches = _CHATML_USER_BLOCK_RE.findall(prompt_msgs)
+        if matches:
+            return matches[-1].strip()
     return str(prompt_msgs)
 
 
@@ -284,6 +307,8 @@ def _resolve_scenario_for_prompt(
 
 
 def _to_int_list(seq_row: Any) -> list[int]:
+    if isinstance(seq_row, Mapping) and "input_ids" in seq_row:
+        seq_row = seq_row["input_ids"]
     if hasattr(seq_row, "tolist"):
         return [int(x) for x in seq_row.tolist()]
     return [int(x) for x in seq_row]
@@ -408,7 +433,7 @@ def _generate_turn_batch(
                     attn_masks.append([0] * pad_cnt + [1] * len(t))
 
                 if torch is not None and hasattr(torch, "tensor"):
-                    device = getattr(model, "device", "cpu")
+                    device = resolve_model_device(model)
                     input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
                     mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
                 else:
@@ -476,6 +501,10 @@ def _generate_turn_batch(
             wants_use_cache = "use_cache" in params or has_var_kw
             wants_top_p = "top_p" in params or has_var_kw
 
+            wants_mask = "attention_mask" in params or has_var_kw
+            wants_pad = "pad_token_id" in params or has_var_kw
+            fallback_device = resolve_model_device(model)
+
             fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
             for msgs in message_batches:
                 input_ids = apply_chat_template_compat(
@@ -485,7 +514,7 @@ def _generate_turn_batch(
                     add_generation_prompt=True,
                     return_tensors="pt",
                     reasoning_effort=reasoning_effort,
-                ).to(getattr(model, "device", "cpu"))
+                ).to(fallback_device)
                 prompt_len = int(input_ids.shape[1])
                 gen_kwargs = {
                     "input_ids": input_ids,
@@ -493,6 +522,10 @@ def _generate_turn_batch(
                     "do_sample": True,
                     "temperature": temperature,
                 }
+                if torch is not None and wants_mask and hasattr(input_ids, "shape"):
+                    gen_kwargs["attention_mask"] = torch.ones_like(input_ids)
+                if pad_id is not None and wants_pad:
+                    gen_kwargs["pad_token_id"] = int(pad_id)
                 if wants_scores:
                     gen_kwargs["output_scores"] = True
                     gen_kwargs["return_dict_in_generate"] = True
@@ -537,6 +570,7 @@ def build_trl_rollout_func(
     *,
     max_turns: int = 6,
     max_new_tokens_per_turn: int = 2048,
+    max_completion_length: int = 4096,
     temperature: float = 1.0,
     top_p: float = 0.95,
     rollout_batch_size: int = 16,
@@ -554,7 +588,13 @@ def build_trl_rollout_func(
         logprobs_all: list[list[float]] = []
         rewards_all: list[float] = []
 
-        model = trainer.model
+        raw_model = trainer.model
+        accelerator = getattr(trainer, "accelerator", None)
+        unwrap_fn = getattr(accelerator, "unwrap_model", None)
+        model = unwrap_fn(raw_model) if callable(unwrap_fn) else raw_model
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        fallback_tok = int(eos_id if eos_id is not None else (pad_id if pad_id is not None else 0))
         step_size = max(1, rollout_batch_size)
         for chunk_start in range(0, len(prompts), step_size):
             chunk = prompts[chunk_start : chunk_start + step_size]
@@ -604,11 +644,15 @@ def build_trl_rollout_func(
 
                 while any(not st["done"] for st in states):
                     active_states = [st for st in states if not st["done"]]
+                    max_remaining = max(
+                        1,
+                        max(max_completion_length - len(st["comp_ids"]) for st in active_states),
+                    )
                     gen_batch = _generate_turn_batch(
                         model,
                         tokenizer,
                         [st["messages"] for st in active_states],
-                        max_new_tokens=max_new_tokens_per_turn,
+                        max_new_tokens=min(max_new_tokens_per_turn, max_remaining),
                         temperature=temperature,
                         top_p=top_p,
                         reasoning_effort=reasoning_effort,
@@ -630,55 +674,71 @@ def build_trl_rollout_func(
                         st["logprobs"].extend(asst_lps)
 
                         obs, reward, done, _ = st["env"].step(reply_text)
-                        st["done"] = bool(done)
                         st["reward"] = float(reward)
-                        if not done:
-                            tool_msg = format_tool_response(obs.get("tool_results", []))
-                            prev_ids = st["prompt_ids"] + st["comp_ids"]
-                            st["messages"].append({"role": "tool", "content": tool_msg})
-                            next_full_ids = _to_int_list(
-                                apply_chat_template_compat(
-                                    tokenizer,
-                                    st["messages"],
-                                    tokenize=True,
-                                    add_generation_prompt=True,
-                                    reasoning_effort=reasoning_effort,
-                                )
+                        if done or len(st["comp_ids"]) >= max_completion_length:
+                            st["done"] = True
+                            continue
+
+                        tool_msg = format_tool_response(obs.get("tool_results", []))
+                        prev_ids = st["prompt_ids"] + st["comp_ids"]
+                        st["messages"].append({"role": "tool", "content": tool_msg})
+                        next_full_ids = _to_int_list(
+                            apply_chat_template_compat(
+                                tokenizer,
+                                st["messages"],
+                                tokenize=True,
+                                add_generation_prompt=True,
+                                reasoning_effort=reasoning_effort,
                             )
+                        )
+                        if (
+                            len(next_full_ids) > len(prev_ids)
+                            and next_full_ids[: len(prev_ids)] == prev_ids
+                        ):
+                            tool_toks = next_full_ids[len(prev_ids) :]
+                        else:
+                            tpl = getattr(tokenizer, "chat_template", None)
                             if (
-                                len(next_full_ids) > len(prev_ids)
-                                and next_full_ids[: len(prev_ids)] == prev_ids
+                                isinstance(tpl, str)
+                                and "<|im_start|>" in tpl
+                                and "<tool_response>" in tpl
                             ):
-                                tool_toks = next_full_ids[len(prev_ids) :]
-                            else:
-                                tpl = getattr(tokenizer, "chat_template", None)
-                                if (
-                                    isinstance(tpl, str)
-                                    and "<|im_start|>" in tpl
-                                    and "<tool_response>" in tpl
-                                ):
-                                    clean_tool = prepare_messages_for_tokenizer(
-                                        [{"role": "tool", "content": tool_msg}], tokenizer
-                                    )[0]["content"]
-                                    tool_seg = (
-                                        f"\n<|im_start|>user\n<tool_response>\n{clean_tool}\n"
-                                        "</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
-                                        "<think>\n"
-                                    )
-                                else:
-                                    tool_seg = f"\n{tool_msg}\n"
-                                tool_toks = _to_int_list(
-                                    tokenizer.encode(tool_seg, add_special_tokens=False)
+                                clean_tool = prepare_messages_for_tokenizer(
+                                    [{"role": "tool", "content": tool_msg}], tokenizer
+                                )[0]["content"]
+                                needs_end = eos_id is not None and (
+                                    not asst_toks or asst_toks[-1] != eos_id
                                 )
-                            st["comp_ids"].extend(tool_toks)
-                            st["comp_mask"].extend([0] * len(tool_toks))
-                            st["logprobs"].extend([0.0] * len(tool_toks))
+                                prefix_end = "<|im_end|>" if needs_end else ""
+                                tool_seg = (
+                                    f"{prefix_end}\n<|im_start|>user\n<tool_response>\n"
+                                    f"{clean_tool}\n"
+                                    "</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+                                    "<think>\n"
+                                )
+                            else:
+                                tool_seg = f"\n{tool_msg}\n"
+                            tool_toks = _to_int_list(
+                                tokenizer.encode(tool_seg, add_special_tokens=False)
+                            )
+                        st["comp_ids"].extend(tool_toks)
+                        st["comp_mask"].extend([0] * len(tool_toks))
+                        st["logprobs"].extend([0.0] * len(tool_toks))
+                        if len(st["comp_ids"]) >= max_completion_length:
+                            st["done"] = True
 
                 for st in states:
+                    comp_ids = st["comp_ids"][:max_completion_length]
+                    comp_mask = st["comp_mask"][:max_completion_length]
+                    comp_lps = st["logprobs"][:max_completion_length]
+                    if not comp_ids:
+                        comp_ids = [fallback_tok]
+                        comp_mask = [0]
+                        comp_lps = [0.0]
                     prompt_ids_all.append(st["prompt_ids"])
-                    completion_ids_all.append(st["comp_ids"])
-                    completion_masks_all.append(st["comp_mask"])
-                    logprobs_all.append(st["logprobs"])
+                    completion_ids_all.append(comp_ids)
+                    completion_masks_all.append(comp_mask)
+                    logprobs_all.append(comp_lps)
                     rewards_all.append(st["reward"])
             finally:
                 for env in envs:
@@ -687,6 +747,7 @@ def build_trl_rollout_func(
         return {
             "prompt_ids": prompt_ids_all,
             "completion_ids": completion_ids_all,
+            "env_mask": completion_masks_all,
             "completion_mask": completion_masks_all,
             "logprobs": logprobs_all,
             "rewards": rewards_all,
@@ -749,17 +810,23 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
     )
 
+    is_adapter = is_peft_adapter_dir(config.model_name)
+    dtype = torch.bfloat16 if config.bf16 else torch.float32
+
     if config.training_mode == "full":
+        if is_adapter:
+            raise ValueError(
+                f"Cannot run --training-mode full on LoRA adapter directory '{config.model_name}'. "
+                "Pass a base/merged model path or use --training-mode lora."
+            )
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-        if getattr(tokenizer, "pad_token_id", None) is None:
-            tokenizer.pad_token = tokenizer.eos_token
         model = AutoModelForCausalLM.from_pretrained(
             config.model_name,
-            torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+            **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
         )
-        model.gradient_checkpointing_enable()
+        prepare_model_for_gradient_checkpointing(model, is_peft_base=False)
     else:
         loaded_with_unsloth = False
         if config.use_unsloth:
@@ -772,41 +839,83 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
                     load_in_4bit=False,
                     fast_inference=False,
                 )
-                model = FastLanguageModel.get_peft_model(
-                    model,
-                    r=config.lora_r,
-                    lora_alpha=config.lora_alpha,
-                    target_modules=config.lora_target_modules,
-                    use_gradient_checkpointing="unsloth",
-                    random_state=config.seed,
-                )
+                if not is_adapter and not hasattr(model, "peft_config"):
+                    model = FastLanguageModel.get_peft_model(
+                        model,
+                        r=config.lora_r,
+                        lora_alpha=config.lora_alpha,
+                        target_modules=config.lora_target_modules,
+                        use_gradient_checkpointing="unsloth",
+                        random_state=config.seed,
+                    )
+                else:
+                    for_training = getattr(FastLanguageModel, "for_training", None)
+                    if callable(for_training):
+                        for_training(model)
                 loaded_with_unsloth = True
-            except (ImportError, NotImplementedError, ValueError):
+            except (
+                ImportError,
+                NotImplementedError,
+                ValueError,
+                RuntimeError,
+                KeyError,
+                AttributeError,
+                TypeError,
+            ) as exc:
+                print(
+                    json.dumps(
+                        {
+                            "event": "unsloth_fallback",
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    ),
+                    flush=True,
+                )
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 loaded_with_unsloth = False
 
         if not loaded_with_unsloth:
-            from peft import LoraConfig, get_peft_model
+            from peft import LoraConfig, PeftModel, get_peft_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-            base_model = AutoModelForCausalLM.from_pretrained(
-                config.model_name,
-                torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
-            )
-            base_model.gradient_checkpointing_enable()
-            lora_cfg = LoraConfig(
-                r=config.lora_r,
-                lora_alpha=config.lora_alpha,
-                target_modules=config.lora_target_modules,
-                task_type="CAUSAL_LM",
-            )
-            model = get_peft_model(base_model, lora_cfg)
+            if is_adapter:
+                base_model_name = read_adapter_base_model(config.model_name)
+                try:
+                    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+                except (OSError, ValueError):
+                    tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    base_model_name,
+                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+                )
+                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+                model = PeftModel.from_pretrained(
+                    base_model,
+                    config.model_name,
+                    is_trainable=True,
+                )
+            else:
+                tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    config.model_name,
+                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+                )
+                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+                lora_cfg = LoraConfig(
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    task_type="CAUSAL_LM",
+                )
+                model = get_peft_model(base_model, lora_cfg)
 
     configure_tokenizer_for_training(
         tokenizer,
         padding_side="left",
         max_seq_length=config.max_seq_length,
     )
+    sync_model_pad_token_id(model, tokenizer)
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
     keep_cols = {"prompt", "seed", "scenario"}
@@ -816,23 +925,28 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     scenario_lookup = (
         load_scenario_lookup(config.train_jsonl) if config.train_jsonl.exists() else None
     )
-    grpo_args = GRPOConfig(
-        output_dir=str(config.output_dir),
-        learning_rate=config.learning_rate,
-        per_device_train_batch_size=config.per_device_train_batch_size,
-        gradient_accumulation_steps=config.gradient_accumulation_steps,
-        num_generations=config.num_generations,
-        max_prompt_length=config.max_prompt_length,
-        max_completion_length=config.max_completion_length,
-        num_train_epochs=config.num_train_epochs,
-        bf16=config.bf16,
-        optim=resolved_optim,
-        save_strategy=config.save_strategy,
-        save_steps=config.save_steps,
-        save_total_limit=config.save_total_limit,
-        save_safetensors=config.save_safetensors,
-        logging_steps=config.logging_steps,
-        seed=config.seed,
+    grpo_args = build_filtered_hf_config(
+        GRPOConfig,
+        {
+            "output_dir": str(config.output_dir),
+            "learning_rate": config.learning_rate,
+            "per_device_train_batch_size": config.per_device_train_batch_size,
+            "gradient_accumulation_steps": config.gradient_accumulation_steps,
+            "num_generations": config.num_generations,
+            "max_prompt_length": config.max_prompt_length,
+            "max_completion_length": config.max_completion_length,
+            "temperature": config.rollout_temperature,
+            "top_p": config.rollout_top_p,
+            "num_train_epochs": config.num_train_epochs,
+            "bf16": config.bf16,
+            "optim": resolved_optim,
+            "save_strategy": config.save_strategy,
+            "save_steps": config.save_steps,
+            "save_total_limit": config.save_total_limit,
+            "save_safetensors": config.save_safetensors,
+            "logging_steps": config.logging_steps,
+            "seed": config.seed,
+        },
     )
     wall_guard = (
         WallTimeGuard(config.max_wall_time_hours)
@@ -848,6 +962,7 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             tokenizer,
             max_turns=config.max_turns,
             max_new_tokens_per_turn=config.rollout_max_new_tokens,
+            max_completion_length=config.max_completion_length,
             temperature=config.rollout_temperature,
             top_p=config.rollout_top_p,
             rollout_batch_size=config.rollout_batch_size,
@@ -894,6 +1009,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Use native HuggingFace transformers + PEFT instead of Unsloth for LoRA.",
     )
+    parser.add_argument("--per-device-train-batch-size", type=int, default=2)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--num-train-epochs", type=int, default=1)
     parser.add_argument("--optim", type=str, default=None)
@@ -948,6 +1065,8 @@ def main(argv: list[str] | None = None) -> None:
         rollout_max_new_tokens=args.rollout_max_new_tokens,
         reasoning_effort=args.reasoning_effort,
         use_unsloth=not args.no_unsloth,
+        per_device_train_batch_size=args.per_device_train_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
         num_train_epochs=args.num_train_epochs,
         optim=args.optim,

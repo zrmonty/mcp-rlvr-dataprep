@@ -19,8 +19,13 @@ from mcp_rlvr.core.schemas import AuditReport, AuditStatus, ScenarioSpec
 from mcp_rlvr.core.training_utils import (
     apply_chat_template_compat,
     configure_tokenizer_for_training,
+    from_pretrained_dtype_kwargs,
+    is_peft_adapter_dir,
     normalize_thinking_reply,
+    read_adapter_base_model,
     reconstruct_openai_compat_reply,
+    resolve_model_device,
+    sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
@@ -56,6 +61,10 @@ def _load_hf_local_generator(
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    if adapter_path is None and is_peft_adapter_dir(model_path):
+        adapter_path = Path(model_path)
+        model_path = read_adapter_base_model(adapter_path)
+
     tok_source = str(adapter_path) if adapter_path is not None else model_path
     try:
         tokenizer = AutoTokenizer.from_pretrained(tok_source)
@@ -66,7 +75,10 @@ def _load_hf_local_generator(
     configure_tokenizer_for_training(tokenizer, padding_side="left", max_seq_length=8192)
 
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    base_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype)
+    base_model = AutoModelForCausalLM.from_pretrained(
+        model_path,
+        **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+    )
     if adapter_path is not None:
         from peft import PeftModel
 
@@ -74,6 +86,7 @@ def _load_hf_local_generator(
     else:
         hf_model = base_model
 
+    sync_model_pad_token_id(hf_model, tokenizer)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     hf_model = hf_model.to(device)
     hf_model.eval()
@@ -88,7 +101,7 @@ def _load_hf_local_generator(
             add_generation_prompt=True,
             return_tensors="pt",
             reasoning_effort=reasoning_effort,
-        ).to(hf_model.device)
+        ).to(resolve_model_device(hf_model))
         attention_mask = torch.ones_like(input_ids)
         gen_kwargs: dict[str, Any] = {
             "input_ids": input_ids,
