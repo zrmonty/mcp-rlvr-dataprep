@@ -3,12 +3,29 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from mcp_rlvr.core.schemas import AuditReport, AuditStatus, FindingCode, Trajectory
 
 _NUMERIC_TOLERANCE = Decimal("0.01")
+_PERCENT_RATIO_TOL = _NUMERIC_TOLERANCE / Decimal("100")
+_BPS_RATIO_TOL = _NUMERIC_TOLERANCE / Decimal("10000")
+_CURRENCY_MULTIPLIERS: dict[str, Decimal] = {
+    "K": Decimal("1000"),
+    "M": Decimal("1000000"),
+    "B": Decimal("1000000000"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ExtractedNumber:
+    """Numeric token paired with its surface unit for safe ratio/bps matching."""
+
+    value: Decimal
+    kind: Literal["plain", "percent", "bps"] = "plain"
+
 
 _PLACEHOLDER_TOKEN_RE = re.compile(r"<[A-Z0-9_]+>")
 _HYPHEN_ID_RE = re.compile(
@@ -21,10 +38,14 @@ _SECURE_2_0_RE = re.compile(r"\bSECURE\s+2\.0\b", re.IGNORECASE)
 _ERROR_CODE_RE = re.compile(r"\b(?:\d{3}_[A-Z0-9_]+|GW_[A-Z0-9_]+)\b")
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _ISO_DATETIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)?\b")
-_PAREN_DOLLAR_RE = re.compile(r"\(\s*\$\s*([\d,]+(?:\.\d+)?)\s*\)")
-_DOLLAR_RE = re.compile(r"(-\s*\$\s*|\$\s*-\s*|\$\s*)([\d,]+(?:\.\d+)?)")
-_WORD_UNIT_NUM_RE = re.compile(
-    r"(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:USD|dollars?|percent|percentage\s+points?)\b",
+_PAREN_DOLLAR_RE = re.compile(r"\(\s*\$\s*([\d,]+(?:\.\d+)?)\s*([KMBkmb])?(?![A-Za-z0-9_])\s*\)")
+_DOLLAR_RE = re.compile(r"(-\s*\$\s*|\$\s*-\s*|\$\s*)([\d,]+(?:\.\d+)?)([KMBkmb])?(?![A-Za-z0-9_])")
+_WORD_CURRENCY_RE = re.compile(
+    r"(-?\d+(?:,\d{3})*(?:\.\d+)?)([KMBkmb])?(?![A-Za-z0-9_])\s*(?:USD|dollars?)\b",
+    re.IGNORECASE,
+)
+_WORD_PERCENT_RE = re.compile(
+    r"(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:percent|percentage\s+points?)\b",
     re.IGNORECASE,
 )
 _PERCENT_RE = re.compile(r"(-?\d+(?:,\d{3})*(?:\.\d+)?)\s*%")
@@ -32,7 +53,7 @@ _BPS_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*bps\b", re.IGNORECASE)
 _AGE_RE = re.compile(r"\bage\s+(?:is\s+)?(\d+)\b", re.IGNORECASE)
 _DAYS_RE = re.compile(r"\b(\d+)\s+days?\b", re.IGNORECASE)
 _STANDALONE_NUM_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+\.\d+)(?![A-Za-z0-9_-]|\.\d)"
+    r"(?<![A-Za-z0-9_.-])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+(?:\.\d+)?)(?![A-Za-z0-9_-]|\.\d)"
 )
 _PLAIN_NUM_RE = re.compile(r"^-?[\d,]+(?:\.\d+)?$")
 _TICKER_RE = re.compile(r"\b([A-Z]{2,5})\b")
@@ -180,43 +201,77 @@ def _parse_decimal(raw: str) -> Decimal | None:
         return None
 
 
-def _extract_numbers_from_text(text: str) -> list[Decimal]:
+def _scale_currency(val: Decimal, suffix: str | None) -> Decimal:
+    if not suffix:
+        return val
+    return val * _CURRENCY_MULTIPLIERS[suffix.upper()]
+
+
+def _extract_numbers_from_text(text: str) -> list[_ExtractedNumber]:
     stripped = _strip_structural_tokens(text)
-    found: list[Decimal] = []
+    found: list[_ExtractedNumber] = []
 
     def _consume_paren_dollar(match: re.Match[str]) -> str:
         val = _parse_decimal(match.group(1))
         if val is not None:
-            found.append(-val)
+            found.append(_ExtractedNumber(-_scale_currency(val, match.group(2)), "plain"))
         return " "
 
     def _consume_dollar(match: re.Match[str]) -> str:
-        prefix, num_raw = match.group(1), match.group(2)
+        prefix, num_raw, suffix = match.group(1), match.group(2), match.group(3)
         val = _parse_decimal(num_raw)
         if val is not None:
-            found.append(-val if "-" in prefix else val)
+            scaled = _scale_currency(val, suffix)
+            found.append(_ExtractedNumber(-scaled if "-" in prefix else scaled, "plain"))
         return " "
 
-    def _consume_plain(match: re.Match[str]) -> str:
+    def _consume_word_currency(match: re.Match[str]) -> str:
         val = _parse_decimal(match.group(1))
         if val is not None:
-            found.append(val)
+            found.append(_ExtractedNumber(_scale_currency(val, match.group(2)), "plain"))
         return " "
+
+    def _consume_with_kind(
+        kind: Literal["plain", "percent", "bps"],
+    ) -> Any:
+        def _handler(match: re.Match[str]) -> str:
+            val = _parse_decimal(match.group(1))
+            if val is not None:
+                found.append(_ExtractedNumber(val, kind))
+            return " "
+
+        return _handler
 
     stripped = _PAREN_DOLLAR_RE.sub(_consume_paren_dollar, stripped)
     stripped = _DOLLAR_RE.sub(_consume_dollar, stripped)
-    stripped = _WORD_UNIT_NUM_RE.sub(_consume_plain, stripped)
-    stripped = _PERCENT_RE.sub(_consume_plain, stripped)
-    stripped = _BPS_RE.sub(_consume_plain, stripped)
-    stripped = _AGE_RE.sub(_consume_plain, stripped)
-    stripped = _DAYS_RE.sub(_consume_plain, stripped)
+    stripped = _WORD_CURRENCY_RE.sub(_consume_word_currency, stripped)
+    stripped = _WORD_PERCENT_RE.sub(_consume_with_kind("percent"), stripped)
+    stripped = _PERCENT_RE.sub(_consume_with_kind("percent"), stripped)
+    stripped = _BPS_RE.sub(_consume_with_kind("bps"), stripped)
+    stripped = _AGE_RE.sub(_consume_with_kind("plain"), stripped)
+    stripped = _DAYS_RE.sub(_consume_with_kind("plain"), stripped)
 
     for match in _STANDALONE_NUM_RE.finditer(stripped):
         val = _parse_decimal(match.group(1))
         if val is not None:
-            found.append(val)
+            found.append(_ExtractedNumber(val, "plain"))
 
     return found
+
+
+def _number_matches_provenance(claim: _ExtractedNumber, prov_numbers: set[Decimal]) -> bool:
+    if any(abs(claim.value - src) <= _NUMERIC_TOLERANCE for src in prov_numbers):
+        return True
+    if claim.kind == "percent":
+        pct_ratio = claim.value / Decimal("100")
+        return any(abs(pct_ratio - src) <= _PERCENT_RATIO_TOL for src in prov_numbers)
+    if claim.kind == "bps":
+        bps_pct = claim.value / Decimal("100")
+        bps_ratio = claim.value / Decimal("10000")
+        return any(abs(bps_pct - src) <= _PERCENT_RATIO_TOL for src in prov_numbers) or any(
+            abs(bps_ratio - src) <= _BPS_RATIO_TOL for src in prov_numbers
+        )
+    return False
 
 
 def _extract_dates_from_text(text: str) -> set[str]:
@@ -271,8 +326,8 @@ def _collect_provenance_from_value(
             dec = _parse_decimal(stripped)
             if dec is not None:
                 numbers.add(dec)
-        for num in _extract_numbers_from_text(value):
-            numbers.add(num)
+        for item in _extract_numbers_from_text(value):
+            numbers.add(item.value)
         return
     if isinstance(value, list):
         for item in value:
@@ -340,13 +395,17 @@ def run_grounding_check(trajectory: Trajectory, report: AuditReport) -> tuple[bo
     if report.as_of_date is not None:
         claim_strings.append(report.as_of_date)
 
-    claimed_numbers: list[Decimal] = []
+    claimed_numbers: list[_ExtractedNumber] = []
     claimed_dates: set[str] = set()
     claimed_tickers: set[str] = set()
     claimed_error_codes: set[str] = set()
     claimed_ref_ids: set[str] = set()
+    called_tools = {tc.tool_name for tc in trajectory.tool_calls}
 
     for finding in report.findings:
+        for src_tool in finding.source_tools:
+            if src_tool not in called_tools:
+                failures.append(f"Ungrounded source_tools claim (tool not called): {src_tool}")
         claim_strings.append(finding.summary)
         for val in finding.evidence_metrics.values():
             claim_strings.append(val)
@@ -354,7 +413,7 @@ def run_grounding_check(trajectory: Trajectory, report: AuditReport) -> tuple[bo
             if _PLAIN_NUM_RE.match(stripped_val):
                 parsed = _parse_decimal(stripped_val)
                 if parsed is not None:
-                    claimed_numbers.append(parsed)
+                    claimed_numbers.append(_ExtractedNumber(parsed, "plain"))
 
     for text in claim_strings:
         claimed_dates.update(_extract_dates_from_text(text))
@@ -363,9 +422,9 @@ def run_grounding_check(trajectory: Trajectory, report: AuditReport) -> tuple[bo
         claimed_ref_ids.update(_extract_ref_ids_from_text(text))
         claimed_numbers.extend(_extract_numbers_from_text(text))
 
-    for num in claimed_numbers:
-        if not any(abs(num - src) <= _NUMERIC_TOLERANCE for src in prov_numbers):
-            failures.append(f"Ungrounded numeric claim: {num}")
+    for num_claim in claimed_numbers:
+        if not _number_matches_provenance(num_claim, prov_numbers):
+            failures.append(f"Ungrounded numeric claim: {num_claim.value}")
 
     for dt in sorted(claimed_dates):
         if dt not in prov_dates:

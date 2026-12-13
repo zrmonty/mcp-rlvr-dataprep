@@ -256,7 +256,11 @@ def evaluate_scenarios(
             if last_obs.get("turn_limit_exceeded"):
                 turn_limit_exceeded_count += 1
                 failure_mode_counts["turn_limit_exceeded"] += 1
-            if ver["stage3_total"] > 0.0 and ver["stage4_coverage_reward"] < 0.20:
+            if (
+                ver["stage3_status_reward"] > 0.0
+                and ver["stage3_f1_score"] > 0.0
+                and ver["stage4_coverage_reward"] < 0.20
+            ):
                 failure_mode_counts["incomplete_source_coverage"] += 1
 
             parsed_report = ver.get("parsed_report")

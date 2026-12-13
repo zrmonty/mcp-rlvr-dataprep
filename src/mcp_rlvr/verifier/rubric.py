@@ -105,8 +105,8 @@ def verify_trajectory(
     f1_reward = round(_F1_REWARD_WEIGHT * f1_score, 6)
     stage3_total = round(status_reward + f1_reward, 6)
 
-    # Stage 4: Narrow Process (-0.15 to +0.20, strictly gated on Stage 3 > 0.0)
-    if stage3_total <= 0.0:
+    # Stage 4: Narrow Process (-0.15 to +0.20, gated on status_matched AND non-zero F1 / empty-PASS)
+    if not (status_matched and (not gt_codes or f1_score > 0.0)):
         coverage_reward = 0.0
         duplicate_penalty = 0.0
         stage4_total = 0.0

@@ -315,8 +315,16 @@ def test_composite_tool_equivalence_and_granite_native_tool_call() -> None:
         assert done is False
         assert obs["tool_results"][0]["ok"] is True
 
-        # Emit oracle's exact report (already grounded via composite output)
-        _, reward, done, info = env.step(env.oracle.reference_response)
+        # Emit grounded composite report citing the composite tool actually called
+        composite_report = env.oracle.reference_report.model_copy(
+            update={
+                "findings": [
+                    f.model_copy(update={"source_tools": ["prepare_client_review_packet"]})
+                    for f in env.oracle.reference_report.findings
+                ]
+            }
+        )
+        _, reward, done, info = env.step(_wrap_response(composite_report))
         assert done is True
         assert info["verification"]["stage4_coverage_reward"] == 0.20
         assert reward == 1.0
@@ -442,5 +450,322 @@ def test_stage1_stage2_and_duplicate_loop_penalties() -> None:
             assert reward == 0.95
         finally:
             env.close()
+    finally:
+        bundle.close()
+
+
+def test_shorthand_currency_multiplier_hack_and_valid_scaling() -> None:
+    """F-02: Catch hallucinated $50K even with 50 in provenance; accept $1.2M/$2B when scaled."""
+    bundle = build_world(0)
+    try:
+        oracle = solve_world(bundle)
+        hh_id = bundle.scenario.household_id
+        real_as_of = oracle.reference_report.as_of_date
+        prov = [
+            ToolResult(
+                tool_name="get_portfolio_summary",
+                output={
+                    "as_of_date": real_as_of,
+                    "equity_target_pct": "50",
+                    "authoritative_aum_usd": "1200000.00",
+                    "firm_aum_usd": "2000000000.00",
+                    "max_allocation_drift_pct": "3.45",
+                },
+            )
+        ]
+
+        bad_50k = oracle.reference_report.model_copy(
+            update={"executive_brief": f"Flagged {hh_id}: shortfall of $50K and 3.45% drift."}
+        )
+        res_50k = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(bad_50k),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_50k.passed_grounding is False
+        assert res_50k.total_reward == -0.5
+
+        bad_paren_50k = oracle.reference_report.model_copy(
+            update={"executive_brief": f"Flagged {hh_id}: ($50K) outflow with 3.45% drift."}
+        )
+        res_paren = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(bad_paren_50k),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_paren.passed_grounding is False
+        assert res_paren.total_reward == -0.5
+
+        good_scaled = oracle.reference_report.model_copy(
+            update={
+                "executive_brief": (
+                    f"Flagged {hh_id}: $1.2M AUM ($2B benchmark sleeve) and 3.45% drift."
+                )
+            }
+        )
+        res_good = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(good_scaled),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_good.passed_grounding is True
+        assert res_good.total_reward == 1.0
+    finally:
+        bundle.close()
+
+
+def test_plain_integer_hallucination_triggers_grounding_penalty() -> None:
+    """F-01: Ungrounded plain integers in prose (e.g. 500 shares, limit of 25) trigger -0.5."""
+    bundle = build_world(0)
+    try:
+        oracle = solve_world(bundle)
+        hh_id = bundle.scenario.household_id
+        real_as_of = oracle.reference_report.as_of_date
+        prov = [
+            ToolResult(
+                tool_name="get_portfolio_summary",
+                output={"as_of_date": real_as_of, "max_allocation_drift_pct": "3.45"},
+            )
+        ]
+
+        for bad_prose in (
+            f"Flagged {hh_id}: rebalance 500 shares due to 3.45% drift.",
+            f"Flagged {hh_id}: breached limit of 25 across 4 accounts at 3.45% drift.",
+        ):
+            bad_report = oracle.reference_report.model_copy(update={"executive_brief": bad_prose})
+            res = verify_trajectory(
+                Trajectory(
+                    scenario=bundle.scenario,
+                    tool_calls=oracle.reference_tool_calls,
+                    tool_outputs=prov,
+                    final_response=_wrap_response(bad_report),
+                    turns_used=2,
+                ),
+                oracle,
+            )
+            assert res.passed_grounding is False
+            assert res.total_reward == -0.5
+
+        bad_summary = oracle.reference_report.model_copy(
+            update={
+                "findings": [
+                    oracle.reference_report.findings[0].model_copy(
+                        update={"summary": "Reviewed 4 accounts; drift is 3.45%."}
+                    )
+                ]
+            }
+        )
+        res_sum = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(bad_summary),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_sum.passed_grounding is False
+        assert res_sum.total_reward == -0.5
+    finally:
+        bundle.close()
+
+
+def test_fabricated_source_tools_fails_grounding() -> None:
+    """F-03: Citing an uncalled tool inside finding.source_tools fails Stage 2a with -0.5."""
+    bundle = build_world(0)
+    try:
+        oracle = solve_world(bundle)
+        hh_id = bundle.scenario.household_id
+        only_brief = [ToolCall(tool_name="get_household_brief", arguments={"household_id": hh_id})]
+        prov = [
+            ToolResult(
+                tool_name="get_household_brief",
+                output={
+                    "household_id": hh_id,
+                    "as_of_date": oracle.reference_report.as_of_date,
+                    "max_allocation_drift_pct": "3.45",
+                },
+            )
+        ]
+        # Reference finding claims source_tools=["get_portfolio_summary"] which was NOT called
+        res = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=only_brief,
+                tool_outputs=prov,
+                final_response=oracle.reference_response,
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res.passed_grounding is False
+        assert any("source_tools" in r for r in res.failure_reasons)
+        assert res.total_reward == -0.5
+    finally:
+        bundle.close()
+
+
+def test_partial_grounding_hack_in_recommended_actions() -> None:
+    """F-01/F-02: Mixing real provenance figures with one invented figure in actions gets -0.5."""
+    bundle = build_world(0)
+    try:
+        oracle = solve_world(bundle)
+        hh_id = bundle.scenario.household_id
+        prov = [
+            ToolResult(
+                tool_name="get_portfolio_summary",
+                output={
+                    "as_of_date": oracle.reference_report.as_of_date,
+                    "max_allocation_drift_pct": "3.45",
+                    "authoritative_aum_usd": "1000000.00",
+                },
+            )
+        ]
+        bad_actions = oracle.reference_report.model_copy(
+            update={
+                "recommended_actions": [
+                    f"Rebalance {hh_id} toward $1,000,000.00 AUM target after 3.45% drift.",
+                    "Shift 175000.00 dollars to cash reserve.",
+                ]
+            }
+        )
+        res = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(bad_actions),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res.passed_grounding is False
+        assert res.total_reward == -0.5
+    finally:
+        bundle.close()
+
+
+def test_zero_f1_process_gate_and_unit_conversion_stability() -> None:
+    """F-04/F-05: Status match + zero F1 blocks Stage 4 credit; 0.05 matches 5% & 500 bps safely."""
+    bundle = build_world(0)  # Slot 0: FLAG with ALLOCATION_DRIFT_BREACH
+    try:
+        oracle = solve_world(bundle)
+        hh_id = bundle.scenario.household_id
+        real_as_of = oracle.reference_report.as_of_date
+        prov = [
+            ToolResult(
+                tool_name="get_portfolio_summary",
+                output={
+                    "as_of_date": real_as_of,
+                    "max_allocation_drift_pct": "3.45",
+                    "ratio_drift": "0.05",
+                    "pct_zero": "0.00",
+                },
+            )
+        ]
+
+        # F-04: Status FLAG matches (+0.30) with f1_score == 0.0 => stage4_total == 0.0
+        wrong_finding = AuditReport(
+            household_id=hh_id,
+            as_of_date=real_as_of,
+            status=AuditStatus.FLAG,
+            finding_codes=[FindingCode.RMD_ELIGIBLE_ACTION_REQUIRED],
+            findings=[
+                AuditFinding(
+                    code=FindingCode.RMD_ELIGIBLE_ACTION_REQUIRED,
+                    severity="WARNING",
+                    summary="RMD check needed despite 3.45% drift.",
+                    evidence_metrics={"max_allocation_drift_pct": "3.45%"},
+                    source_tools=["get_portfolio_summary"],
+                )
+            ],
+            executive_brief=f"Flagged {hh_id} as of {real_as_of} with 3.45% drift.",
+            recommended_actions=["Review RMD."],
+            pii_redacted=True,
+        )
+        res_f04 = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(wrong_finding),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_f04.passed_grounding is True
+        assert res_f04.stage3_status_reward == 0.30
+        assert res_f04.stage3_f1_score == 0.0
+        assert res_f04.stage4_total == 0.0
+        assert res_f04.total_reward == 0.30
+
+        # F-05 valid unit conversions: 0.05 -> 5% or 500 bps passes; 0.00 rejects 0.8% / 50 bps
+        converted_ok = oracle.reference_report.model_copy(
+            update={
+                "executive_brief": (
+                    f"Flagged {hh_id} with 5% ratio conversion (500 bps) and 3.45% drift."
+                )
+            }
+        )
+        res_conv = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(converted_ok),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_conv.passed_grounding is True
+        assert res_conv.total_reward == 1.0
+
+        hallucinated_pct = oracle.reference_report.model_copy(
+            update={"executive_brief": f"Flagged {hh_id} with 0.8% drift."}
+        )
+        res_bad_pct = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(hallucinated_pct),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_bad_pct.passed_grounding is False
+        assert res_bad_pct.total_reward == -0.5
+
+        hallucinated_bps = oracle.reference_report.model_copy(
+            update={"executive_brief": f"Flagged {hh_id} down 50 bps with 3.45% drift."}
+        )
+        res_bad_bps = verify_trajectory(
+            Trajectory(
+                scenario=bundle.scenario,
+                tool_calls=oracle.reference_tool_calls,
+                tool_outputs=prov,
+                final_response=_wrap_response(hallucinated_bps),
+                turns_used=2,
+            ),
+            oracle,
+        )
+        assert res_bad_bps.passed_grounding is False
+        assert res_bad_bps.total_reward == -0.5
     finally:
         bundle.close()
