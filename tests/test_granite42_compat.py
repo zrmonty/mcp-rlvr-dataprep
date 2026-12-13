@@ -20,19 +20,22 @@ from mcp_rlvr.core.training_utils import (
     configure_tokenizer_for_training,
     ensure_assistant_generation_tags,
     from_pretrained_dtype_kwargs,
+    inference_mode_for_generation,
     is_peft_adapter_dir,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
     prepare_model_for_gradient_checkpointing,
     read_adapter_base_model,
     reconstruct_openai_compat_reply,
+    resolve_latest_checkpoint_dir,
     resolve_model_device,
+    resolve_runtime_optimizer,
     sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
 from scripts.eval_model import _parse_args as parse_eval_args
-from scripts.train_grpo import GRPOTrainingConfig, build_trl_rollout_func
+from scripts.train_grpo import GRPOTrainingConfig, build_trl_rollout_func, load_scenario_pool
 from scripts.train_grpo import _parse_args as parse_grpo_args
 from scripts.train_sft import SFTWarmupConfig
 from scripts.train_sft import _parse_args as parse_sft_args
@@ -807,3 +810,261 @@ def test_grpo_config_vram_defaults_cli_flags_and_divisibility_validator() -> Non
     )
     assert grpo_ns.per_device_train_batch_size == 1
     assert grpo_ns.gradient_accumulation_steps == 16
+
+
+def test_inference_mode_for_generation_toggles_activation_and_gradient_checkpointing() -> None:
+    """Verify inference_mode_for_generation disables/restores v5.23+ AC, legacy GC, and cache."""
+
+    class _V5ActivationCkptPeft:
+        def __init__(self) -> None:
+            self.training = True
+            self.config = SimpleNamespace(use_cache=False)
+            self.base_model = SimpleNamespace(
+                model=SimpleNamespace(config=SimpleNamespace(use_cache=False))
+            )
+            self.is_activation_checkpointing = True
+            self.events: list[str] = []
+
+        def eval(self) -> None:
+            self.training = False
+            self.events.append("eval")
+
+        def train(self, mode: bool = True) -> None:
+            self.training = mode
+            self.events.append(f"train:{mode}")
+
+        def activation_checkpointing_disable(self) -> None:
+            self.is_activation_checkpointing = False
+            self.events.append("ac_disable")
+
+        def activation_checkpointing_enable(
+            self, activation_checkpointing_kwargs: dict[str, Any] | None = None
+        ) -> None:
+            self.is_activation_checkpointing = True
+            self.events.append(f"ac_enable:{activation_checkpointing_kwargs}")
+
+    v5_model = _V5ActivationCkptPeft()
+    with pytest.raises(RuntimeError, match="boom"), inference_mode_for_generation(v5_model):
+        assert v5_model.training is False
+        assert v5_model.config.use_cache is True
+        assert v5_model.base_model.model.config.use_cache is True
+        assert v5_model.is_activation_checkpointing is False
+        raise RuntimeError("boom")
+
+    assert v5_model.training is True
+    assert v5_model.config.use_cache is False
+    assert v5_model.base_model.model.config.use_cache is False
+    assert v5_model.is_activation_checkpointing is True
+    assert "ac_disable" in v5_model.events
+    assert "ac_enable:{'use_reentrant': False}" in v5_model.events
+
+    # Legacy gradient_checkpointing model + Unsloth skip guard
+    class _LegacyGcModel:
+        def __init__(self, *, unsloth: bool = False) -> None:
+            self.training = True
+            self.config = SimpleNamespace(use_cache=False)
+            self.is_gradient_checkpointing = True
+            self._unsloth_patched = unsloth
+            self.disabled = 0
+            self.enabled = 0
+
+        def eval(self) -> None:
+            self.training = False
+
+        def train(self, mode: bool = True) -> None:
+            self.training = mode
+
+        def gradient_checkpointing_disable(self) -> None:
+            self.is_gradient_checkpointing = False
+            self.disabled += 1
+
+        def gradient_checkpointing_enable(
+            self, gradient_checkpointing_kwargs: dict[str, Any] | None = None
+        ) -> None:
+            del gradient_checkpointing_kwargs
+            self.is_gradient_checkpointing = True
+            self.enabled += 1
+
+    legacy = _LegacyGcModel(unsloth=False)
+    with inference_mode_for_generation(legacy):
+        assert legacy.is_gradient_checkpointing is False
+    assert legacy.is_gradient_checkpointing is True
+    assert legacy.disabled == 1 and legacy.enabled == 1
+
+    unsloth_m = _LegacyGcModel(unsloth=True)
+    with inference_mode_for_generation(unsloth_m):
+        assert unsloth_m.is_gradient_checkpointing is True
+    assert unsloth_m.disabled == 0 and unsloth_m.enabled == 0
+
+
+def test_resolve_runtime_optimizer_bnb_fallback_and_explicit_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify full-FT falls back to adafactor when bitsandbytes is missing, or errors if forced."""
+    import importlib.util
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    # Dry-run stays deterministic
+    assert (
+        resolve_runtime_optimizer(None, training_mode="full", check_available=False)
+        == "adamw_bnb_8bit"
+    )
+    # Auto-selected full-FT falls back cleanly to adafactor
+    assert (
+        resolve_runtime_optimizer(None, training_mode="full", check_available=True) == "adafactor"
+    )
+    # Explicit --optim adamw_bnb_8bit fails fast with actionable ImportError
+    with pytest.raises(ImportError, match="bitsandbytes"):
+        resolve_runtime_optimizer("adamw_bnb_8bit", training_mode="full", check_available=True)
+    # LoRA default is unaffected
+    assert (
+        resolve_runtime_optimizer(None, training_mode="lora", check_available=True) == "adamw_torch"
+    )
+
+
+def test_resolve_latest_checkpoint_skips_corrupt_partial_dir(tmp_path: Path) -> None:
+    """Verify 'latest' prefers complete checkpoints with trainer_state.json over partial dirs."""
+    (tmp_path / "checkpoint-50").mkdir()
+    (tmp_path / "checkpoint-50" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "checkpoint-150").mkdir()
+    (tmp_path / "checkpoint-150" / "trainer_state.json").write_text("{}", encoding="utf-8")
+    # Simulate a half-written checkpoint from a 24h Colab hard-kill (missing trainer_state.json)
+    (tmp_path / "checkpoint-187").mkdir()
+
+    assert resolve_latest_checkpoint_dir(tmp_path, "latest") == str(tmp_path / "checkpoint-150")
+
+
+def test_grpo_scenario_pool_round_robin_preserves_group_consistency(tmp_path: Path) -> None:
+    """Verify duplicate prompts share one world within a GRPO group and cycle across groups."""
+    b1 = build_world(5, domain_pack="core_8")
+    b2 = build_world(6, domain_pack="core_8")
+    try:
+        shared_prompt = "Review my upcoming client meetings for the next 7 days."
+        sc1 = b1.scenario.model_copy(update={"prompt": shared_prompt})
+        sc2 = b2.scenario.model_copy(update={"prompt": shared_prompt})
+        b1.scenario = sc1
+        b2.scenario = sc2
+        o1 = solve_world(b1)
+        o2 = solve_world(b2)
+        turns1 = oracle_action_turns(o1)
+        turns2 = oracle_action_turns(o2)
+    finally:
+        b1.close()
+        b2.close()
+
+    jsonl_path = tmp_path / "dup_prompts.jsonl"
+    jsonl_path.write_text(
+        "\n".join(
+            json.dumps({"seed": sc.seed, "scenario": sc.model_dump(mode="json")})
+            for sc in (sc1, sc2)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pool = load_scenario_pool(jsonl_path)
+    assert [s.seed for s in pool[shared_prompt]] == [sc1.seed, sc2.seed]
+
+    class _MiniTok:
+        pad_token_id = 0
+        eos_token_id = 2
+        chat_template = "{{ messages }}"
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [10 + b for b in text.encode("utf-8")]
+
+        def decode(self, tokens: Any, skip_special_tokens: bool = True) -> str:
+            toks = [int(t) for t in tokens]
+            if skip_special_tokens:
+                toks = [t for t in toks if t not in {0, 2}]
+            return bytes(t - 10 for t in toks).decode("utf-8", errors="ignore")
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = True,
+            add_generation_prompt: bool = True,
+            return_dict: bool = False,
+        ) -> list[int]:
+            del tokenize, add_generation_prompt, return_dict
+            return self.encode(messages[-1]["content"])
+
+    tok = _MiniTok()
+
+    def _make_oracle_model(turns_per_slot: list[list[str]]) -> Any:
+        step_idx = [0]
+
+        class _SeqModel:
+            device = "cpu"
+
+            def generate(
+                self,
+                *,
+                input_ids: Any,
+                attention_mask: Any = None,
+                max_new_tokens: int = 128,
+                do_sample: bool = True,
+                temperature: float = 1.0,
+                pad_token_id: int = 0,
+                output_scores: bool = False,
+                return_dict_in_generate: bool = False,
+                use_cache: bool = True,
+            ) -> Any:
+                del attention_mask, max_new_tokens, do_sample, temperature, pad_token_id
+                del output_scores, return_dict_in_generate, use_cache
+                t_idx = step_idx[0]
+                step_idx[0] += 1
+                rows = list(input_ids)
+                seqs: list[list[int]] = []
+                for r_idx, r in enumerate(rows):
+                    reply = turns_per_slot[r_idx][min(t_idx, len(turns_per_slot[r_idx]) - 1)]
+                    seqs.append([*r, *tok.encode(reply), 2])
+                return SimpleNamespace(sequences=seqs, scores=None)
+
+        return _SeqModel()
+
+    rollout_fn = build_trl_rollout_func(
+        tok,
+        max_turns=6,
+        rollout_batch_size=4,
+        domain_pack="core_8",
+        scenario_pool=pool,
+    )
+    prompt_msg = [{"role": "user", "content": shared_prompt}]
+
+    # Group 1 (G=2): both rollouts must hit sc1 (seed 5), so turns1 scores 1.0 on both
+    out1 = rollout_fn(
+        [prompt_msg, prompt_msg],
+        SimpleNamespace(
+            model=_make_oracle_model([turns1, turns1]), args=SimpleNamespace(num_generations=2)
+        ),
+    )
+    assert out1["rewards"] == [1.0, 1.0]
+
+    # Group 2 (G=2): cursor advances to sc2 (seed 6), so turns2 scores 1.0 on both
+    out2 = rollout_fn(
+        [prompt_msg, prompt_msg],
+        SimpleNamespace(
+            model=_make_oracle_model([turns2, turns2]), args=SimpleNamespace(num_generations=2)
+        ),
+    )
+    assert out2["rewards"] == [1.0, 1.0]
+
+
+def test_sft_and_grpo_report_to_none_unsloth_import_order_and_rollout_batch_default() -> None:
+    """Verify headless Colab report_to='none', rollout_batch_size=4, and Unsloth import order."""
+    assert SFTWarmupConfig().report_to == "none"
+    grpo_cfg = GRPOTrainingConfig()
+    assert grpo_cfg.report_to == "none"
+    assert grpo_cfg.rollout_batch_size == 4
+
+    assert parse_sft_args(["--report-to", "wandb"]).report_to == "wandb"
+    assert parse_grpo_args(["--report-to", "tensorboard"]).report_to == "tensorboard"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for script_name in ("train_sft.py", "train_grpo.py"):
+        src = (repo_root / "scripts" / script_name).read_text(encoding="utf-8")
+        unsloth_pos = src.index("from unsloth import FastLanguageModel")
+        trl_pos = src.index("from trl import")
+        assert unsloth_pos < trl_pos, f"{script_name} must import unsloth before trl"

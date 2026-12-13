@@ -25,12 +25,15 @@ from mcp_rlvr.core.training_utils import (
     build_transformers_wall_time_callback,
     configure_tokenizer_for_training,
     from_pretrained_dtype_kwargs,
+    inference_mode_for_generation,
     is_peft_adapter_dir,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
     prepare_model_for_gradient_checkpointing,
     read_adapter_base_model,
+    resolve_latest_checkpoint_dir,
     resolve_model_device,
+    resolve_runtime_optimizer,
     sync_model_pad_token_id,
 )
 
@@ -46,7 +49,7 @@ class GRPOTrainingConfig(BaseModel):
     tool_call_format: Literal["auto", "xml", "granite"] = "auto"
     num_generations: int = Field(default=16, ge=2, le=64)
     max_turns: int = Field(default=6, ge=1, le=12)
-    rollout_batch_size: int = Field(default=16, ge=1, le=128)
+    rollout_batch_size: int = Field(default=4, ge=1, le=128)
     rollout_temperature: float = Field(default=1.0, gt=0.0, le=2.0)
     rollout_top_p: float = Field(default=0.95, gt=0.0, le=1.0)
     rollout_max_new_tokens: int = Field(default=2048, ge=64, le=8192)
@@ -82,6 +85,7 @@ class GRPOTrainingConfig(BaseModel):
     save_total_limit: int = Field(default=4, ge=1, le=20)
     save_safetensors: bool = True
     logging_steps: int = Field(default=10, ge=1, le=100)
+    report_to: str = "none"
     resume_from_checkpoint: str | None = None
     max_wall_time_hours: float | None = Field(default=None, gt=0.0, le=168.0)
     seed: int = 42
@@ -98,9 +102,6 @@ class GRPOTrainingConfig(BaseModel):
         return self
 
 
-_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
-
-
 def resolve_resume_checkpoint(
     output_dir: Path,
     resume_from_checkpoint: str | None,
@@ -108,28 +109,11 @@ def resolve_resume_checkpoint(
     must_exist: bool = True,
 ) -> str | None:
     """Resolve an explicit checkpoint path or 'latest' step checkpoint under output_dir."""
-    if resume_from_checkpoint is None or not resume_from_checkpoint.strip():
-        return None
-    raw = resume_from_checkpoint.strip()
-    if raw.lower() == "latest":
-        if not output_dir.exists():
-            return None
-        candidates: list[tuple[int, Path]] = []
-        for entry in output_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            match = _CHECKPOINT_DIR_RE.match(entry.name)
-            if match is not None:
-                candidates.append((int(match.group(1)), entry))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: item[0])
-        return str(candidates[-1][1])
-
-    explicit = Path(raw)
-    if must_exist and not explicit.exists():
-        raise FileNotFoundError(f"Checkpoint path does not exist: {explicit}")
-    return str(explicit)
+    return resolve_latest_checkpoint_dir(
+        output_dir,
+        resume_from_checkpoint,
+        must_exist=must_exist,
+    )
 
 
 @dataclass(slots=True)
@@ -264,7 +248,7 @@ _CHATML_USER_BLOCK_RE = re.compile(r"<\|im_start\|>user\n(.*?)(?:<\|im_end\|>|\Z
 
 
 def load_scenario_lookup(jsonl_path: Path) -> dict[str, ScenarioSpec]:
-    """Load unique prompt -> ScenarioSpec lookup table from JSONL dataset."""
+    """Load unique prompt -> first ScenarioSpec lookup table from JSONL dataset."""
     lookup: dict[str, ScenarioSpec] = {}
     with jsonl_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -274,6 +258,19 @@ def load_scenario_lookup(jsonl_path: Path) -> dict[str, ScenarioSpec]:
             sc = ScenarioSpec.model_validate(row["scenario"])
             lookup.setdefault(sc.prompt, sc)
     return lookup
+
+
+def load_scenario_pool(jsonl_path: Path) -> dict[str, list[ScenarioSpec]]:
+    """Load prompt -> ordered list of all ScenarioSpecs sharing that prompt."""
+    pool: dict[str, list[ScenarioSpec]] = {}
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sc = ScenarioSpec.model_validate(row["scenario"])
+            pool.setdefault(sc.prompt, []).append(sc)
+    return pool
 
 
 def _extract_user_prompt_text(prompt_msgs: Any) -> str:
@@ -328,6 +325,31 @@ def _extract_token_logprob_from_row(logits_row: Any, tok_id: int) -> float:
     return (vals[tok_id] - max_v) - math.log(exp_sum)
 
 
+def _trim_gen_ids_and_logprobs(
+    raw_gen: list[int],
+    raw_lps: list[float] | None,
+    *,
+    eos_token_id: int | None = None,
+    pad_token_id: int | None = None,
+) -> tuple[list[int], list[float]]:
+    """Trim generated IDs (and optional paired logprobs) at first EOS (inclusive) or PAD."""
+    gen_ids: list[int] = []
+    lps: list[float] = []
+    for idx, tok in enumerate(raw_gen):
+        if pad_token_id is not None and pad_token_id != eos_token_id and tok == pad_token_id:
+            if not gen_ids:
+                continue
+            break
+        gen_ids.append(int(tok))
+        if raw_lps is not None and idx < len(raw_lps):
+            lps.append(float(raw_lps[idx]))
+        else:
+            lps.append(0.0)
+        if eos_token_id is not None and tok == eos_token_id:
+            break
+    return gen_ids, lps
+
+
 def _extract_token_ids_and_logprobs(
     sequence_row: Any,
     prompt_len: int,
@@ -339,15 +361,12 @@ def _extract_token_ids_and_logprobs(
 ) -> tuple[list[int], list[float]]:
     """Slice generated token IDs after ``prompt_len`` and pair with real step logprobs."""
     raw_gen = _to_int_list(sequence_row)[prompt_len:]
-    gen_ids: list[int] = []
-    for tok in raw_gen:
-        if pad_token_id is not None and pad_token_id != eos_token_id and tok == pad_token_id:
-            if not gen_ids:
-                continue
-            break
-        gen_ids.append(tok)
-        if eos_token_id is not None and tok == eos_token_id:
-            break
+    gen_ids, _ = _trim_gen_ids_and_logprobs(
+        raw_gen,
+        None,
+        eos_token_id=eos_token_id,
+        pad_token_id=pad_token_id,
+    )
 
     if scores is None or len(scores) == 0:
         return gen_ids, [0.0] * len(gen_ids)
@@ -359,6 +378,65 @@ def _extract_token_ids_and_logprobs(
         for step in range(n_steps)
     ]
     return gen_ids, lps
+
+
+def _extract_batch_ids_and_logprobs(
+    sequences: Any,
+    prompt_len: int,
+    scores: Any,
+    batch_size: int,
+    *,
+    torch_mod: Any = None,
+    eos_token_id: int | None = None,
+    pad_token_id: int | None = None,
+) -> list[tuple[list[int], list[float]]]:
+    """Vectorized GPU batch logprob extraction with safe fallback for non-tensor mocks."""
+    tensor_cls = getattr(torch_mod, "Tensor", None)
+    if (
+        isinstance(tensor_cls, type)
+        and scores is not None
+        and len(scores) > 0
+        and isinstance(sequences, tensor_cls)
+        and isinstance(scores[0], tensor_cls)
+    ):
+        gen_tensor = sequences[:, prompt_len:]
+        n_steps = min(int(gen_tensor.shape[1]), len(scores))
+        if n_steps > 0:
+            step_lp_cols = [
+                scores[step]
+                .float()
+                .log_softmax(dim=-1)
+                .gather(1, gen_tensor[:, step : step + 1])
+                .squeeze(1)
+                for step in range(n_steps)
+            ]
+            lp_rows: list[list[float]] = torch_mod.stack(step_lp_cols, dim=1).cpu().tolist()
+            del step_lp_cols
+        else:
+            lp_rows = [[] for _ in range(batch_size)]
+        gen_rows: list[list[int]] = gen_tensor[:, :n_steps].cpu().tolist()
+        del gen_tensor
+        return [
+            _trim_gen_ids_and_logprobs(
+                gen_rows[row_idx],
+                lp_rows[row_idx],
+                eos_token_id=eos_token_id,
+                pad_token_id=pad_token_id,
+            )
+            for row_idx in range(batch_size)
+        ]
+
+    return [
+        _extract_token_ids_and_logprobs(
+            sequences[row_idx],
+            prompt_len,
+            scores,
+            row_idx,
+            eos_token_id=eos_token_id,
+            pad_token_id=pad_token_id,
+        )
+        for row_idx in range(batch_size)
+    ]
 
 
 def _supports_batched_scored_generate(model: Any, tokenizer: Any) -> bool:
@@ -384,13 +462,6 @@ def _generate_turn_batch(
     reasoning_effort: Literal["full", "low"] = "full",
 ) -> list[tuple[str, list[int] | None, list[float] | None]]:
     """Generate one synchronized turn for a batch of active multi-turn conversations."""
-    was_training: bool | None = getattr(model, "training", None)
-    eval_fn = getattr(model, "eval", None)
-    train_fn = getattr(model, "train", None)
-    model_cfg = getattr(model, "config", None)
-    had_use_cache = model_cfg is not None and hasattr(model_cfg, "use_cache")
-    prev_use_cache = getattr(model_cfg, "use_cache", None) if had_use_cache else None
-
     try:
         import torch
 
@@ -399,170 +470,156 @@ def _generate_turn_batch(
         torch = None  # type: ignore[assignment]
         no_grad_ctx = contextlib.nullcontext()
 
-    try:
-        if callable(eval_fn):
-            eval_fn()
-        if had_use_cache:
-            model_cfg.use_cache = True
-
-        with no_grad_ctx:
-            if _supports_batched_scored_generate(model, tokenizer):
-                tok_lists: list[list[int]] = [
-                    _to_int_list(
-                        apply_chat_template_compat(
-                            tokenizer,
-                            msgs,
-                            tokenize=True,
-                            add_generation_prompt=True,
-                            reasoning_effort=reasoning_effort,
-                        )
+    with inference_mode_for_generation(model), no_grad_ctx:
+        if _supports_batched_scored_generate(model, tokenizer):
+            tok_lists: list[list[int]] = [
+                _to_int_list(
+                    apply_chat_template_compat(
+                        tokenizer,
+                        msgs,
+                        tokenize=True,
+                        add_generation_prompt=True,
+                        reasoning_effort=reasoning_effort,
                     )
-                    for msgs in message_batches
-                ]
-                max_len = max(len(t) for t in tok_lists)
-                eos_id = getattr(tokenizer, "eos_token_id", None)
-                pad_id = getattr(tokenizer, "pad_token_id", None)
-                if pad_id is None:
-                    pad_id = eos_id if eos_id is not None else 0
-
-                padded_ids: list[list[int]] = []
-                attn_masks: list[list[int]] = []
-                for t in tok_lists:
-                    pad_cnt = max_len - len(t)
-                    padded_ids.append([int(pad_id)] * pad_cnt + t)
-                    attn_masks.append([0] * pad_cnt + [1] * len(t))
-
-                if torch is not None and hasattr(torch, "tensor"):
-                    device = resolve_model_device(model)
-                    input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
-                    mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
-                else:
-                    input_tensor = padded_ids
-                    mask_tensor = attn_masks
-
-                gen_params = inspect.signature(model.generate).parameters
-                has_var_kw = any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
                 )
-                gen_kwargs: dict[str, Any] = {
-                    "input_ids": input_tensor,
-                    "attention_mask": mask_tensor,
-                    "max_new_tokens": max_new_tokens,
-                    "do_sample": True,
-                    "temperature": temperature,
-                    "pad_token_id": int(pad_id),
-                    "output_scores": True,
-                    "return_dict_in_generate": True,
-                }
-                if "use_cache" in gen_params or has_var_kw:
-                    gen_kwargs["use_cache"] = True
-                if "top_p" in gen_params or has_var_kw:
-                    gen_kwargs["top_p"] = top_p
-
-                gen_out = model.generate(**gen_kwargs)
-                sequences = getattr(gen_out, "sequences", gen_out)
-                scores = getattr(gen_out, "scores", None)
-                has_scores = scores is not None
-
-                extracted = [
-                    _extract_token_ids_and_logprobs(
-                        sequences[row_idx],
-                        max_len,
-                        scores,
-                        row_idx,
-                        eos_token_id=eos_id,
-                        pad_token_id=pad_id,
-                    )
-                    for row_idx in range(len(message_batches))
-                ]
-                del scores, sequences, gen_out
-
-                results: list[tuple[str, list[int] | None, list[float] | None]] = []
-                for gen_ids, lps in extracted:
-                    reply = normalize_thinking_reply(
-                        str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-                    )
-                    results.append(
-                        (
-                            reply,
-                            gen_ids if has_scores else None,
-                            lps if has_scores else None,
-                        )
-                    )
-                return results
-
-            # Fallback supporting lightweight CPU mocks and non-torch test harnesses
+                for msgs in message_batches
+            ]
+            max_len = max(len(t) for t in tok_lists)
             eos_id = getattr(tokenizer, "eos_token_id", None)
             pad_id = getattr(tokenizer, "pad_token_id", None)
-            sig = inspect.signature(model.generate)
-            params = sig.parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            wants_scores = "output_scores" in params or has_var_kw
-            wants_use_cache = "use_cache" in params or has_var_kw
-            wants_top_p = "top_p" in params or has_var_kw
+            if pad_id is None:
+                pad_id = eos_id if eos_id is not None else 0
 
-            wants_mask = "attention_mask" in params or has_var_kw
-            wants_pad = "pad_token_id" in params or has_var_kw
-            fallback_device = resolve_model_device(model)
+            padded_ids: list[list[int]] = []
+            attn_masks: list[list[int]] = []
+            for t in tok_lists:
+                pad_cnt = max_len - len(t)
+                padded_ids.append([int(pad_id)] * pad_cnt + t)
+                attn_masks.append([0] * pad_cnt + [1] * len(t))
 
-            fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
-            for msgs in message_batches:
-                input_ids = apply_chat_template_compat(
-                    tokenizer,
-                    msgs,
-                    tokenize=True,
-                    add_generation_prompt=True,
-                    return_tensors="pt",
-                    reasoning_effort=reasoning_effort,
-                ).to(fallback_device)
-                prompt_len = int(input_ids.shape[1])
-                gen_kwargs = {
-                    "input_ids": input_ids,
-                    "max_new_tokens": max_new_tokens,
-                    "do_sample": True,
-                    "temperature": temperature,
-                }
-                if torch is not None and wants_mask and hasattr(input_ids, "shape"):
-                    gen_kwargs["attention_mask"] = torch.ones_like(input_ids)
-                if pad_id is not None and wants_pad:
-                    gen_kwargs["pad_token_id"] = int(pad_id)
-                if wants_scores:
-                    gen_kwargs["output_scores"] = True
-                    gen_kwargs["return_dict_in_generate"] = True
-                if wants_use_cache:
-                    gen_kwargs["use_cache"] = True
-                if wants_top_p:
-                    gen_kwargs["top_p"] = top_p
-                gen_out = model.generate(**gen_kwargs)
-                sequences = getattr(gen_out, "sequences", gen_out)
-                scores = getattr(gen_out, "scores", None)
-                if scores is not None:
-                    gen_ids, lps = _extract_token_ids_and_logprobs(
-                        sequences[0],
-                        prompt_len,
-                        scores,
-                        0,
-                        eos_token_id=eos_id,
-                        pad_token_id=pad_id,
+            if torch is not None and hasattr(torch, "tensor"):
+                device = resolve_model_device(model)
+                input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
+                mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
+            else:
+                input_tensor = padded_ids
+                mask_tensor = attn_masks
+
+            gen_params = inspect.signature(model.generate).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values())
+            gen_kwargs: dict[str, Any] = {
+                "input_ids": input_tensor,
+                "attention_mask": mask_tensor,
+                "max_new_tokens": max_new_tokens,
+                "do_sample": True,
+                "temperature": temperature,
+                "pad_token_id": int(pad_id),
+                "output_scores": True,
+                "return_dict_in_generate": True,
+            }
+            if "use_cache" in gen_params or has_var_kw:
+                gen_kwargs["use_cache"] = True
+            if "top_p" in gen_params or has_var_kw:
+                gen_kwargs["top_p"] = top_p
+
+            gen_out = model.generate(**gen_kwargs)
+            sequences = getattr(gen_out, "sequences", gen_out)
+            scores = getattr(gen_out, "scores", None)
+            has_scores = scores is not None
+
+            extracted = _extract_batch_ids_and_logprobs(
+                sequences,
+                max_len,
+                scores,
+                len(message_batches),
+                torch_mod=torch,
+                eos_token_id=eos_id,
+                pad_token_id=pad_id,
+            )
+            del scores, sequences, gen_out
+            if torch is not None and hasattr(torch, "cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            results: list[tuple[str, list[int] | None, list[float] | None]] = []
+            for gen_ids, lps in extracted:
+                reply = normalize_thinking_reply(
+                    str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                )
+                results.append(
+                    (
+                        reply,
+                        gen_ids if has_scores else None,
+                        lps if has_scores else None,
                     )
-                    del scores, sequences, gen_out
-                    reply = normalize_thinking_reply(
-                        str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-                    )
-                    fallback_results.append((reply, gen_ids, lps))
-                else:
-                    new_tokens = sequences[0, prompt_len:]
-                    del scores, sequences, gen_out
-                    reply = normalize_thinking_reply(
-                        str(tokenizer.decode(new_tokens, skip_special_tokens=True))
-                    )
-                    fallback_results.append((reply, None, None))
-            return fallback_results
-    finally:
-        if had_use_cache:
-            model_cfg.use_cache = prev_use_cache
-        if was_training is not None and callable(train_fn):
-            train_fn(bool(was_training))
+                )
+            return results
+
+        # Fallback supporting lightweight CPU mocks and non-torch test harnesses
+        eos_id = getattr(tokenizer, "eos_token_id", None)
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        sig = inspect.signature(model.generate)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        wants_scores = "output_scores" in params or has_var_kw
+        wants_use_cache = "use_cache" in params or has_var_kw
+        wants_top_p = "top_p" in params or has_var_kw
+        wants_mask = "attention_mask" in params or has_var_kw
+        wants_pad = "pad_token_id" in params or has_var_kw
+        fallback_device = resolve_model_device(model)
+
+        fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
+        for msgs in message_batches:
+            input_ids = apply_chat_template_compat(
+                tokenizer,
+                msgs,
+                tokenize=True,
+                add_generation_prompt=True,
+                return_tensors="pt",
+                reasoning_effort=reasoning_effort,
+            ).to(fallback_device)
+            prompt_len = int(input_ids.shape[1])
+            gen_kwargs = {
+                "input_ids": input_ids,
+                "max_new_tokens": max_new_tokens,
+                "do_sample": True,
+                "temperature": temperature,
+            }
+            if torch is not None and wants_mask and hasattr(input_ids, "shape"):
+                gen_kwargs["attention_mask"] = torch.ones_like(input_ids)
+            if pad_id is not None and wants_pad:
+                gen_kwargs["pad_token_id"] = int(pad_id)
+            if wants_scores:
+                gen_kwargs["output_scores"] = True
+                gen_kwargs["return_dict_in_generate"] = True
+            if wants_use_cache:
+                gen_kwargs["use_cache"] = True
+            if wants_top_p:
+                gen_kwargs["top_p"] = top_p
+            gen_out = model.generate(**gen_kwargs)
+            sequences = getattr(gen_out, "sequences", gen_out)
+            scores = getattr(gen_out, "scores", None)
+            if scores is not None:
+                gen_ids, lps = _extract_token_ids_and_logprobs(
+                    sequences[0],
+                    prompt_len,
+                    scores,
+                    0,
+                    eos_token_id=eos_id,
+                    pad_token_id=pad_id,
+                )
+                del scores, sequences, gen_out
+                reply = normalize_thinking_reply(
+                    str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                )
+                fallback_results.append((reply, gen_ids, lps))
+            else:
+                new_tokens = sequences[0, prompt_len:]
+                del scores, sequences, gen_out
+                reply = normalize_thinking_reply(
+                    str(tokenizer.decode(new_tokens, skip_special_tokens=True))
+                )
+                fallback_results.append((reply, None, None))
+        return fallback_results
 
 
 def build_trl_rollout_func(
@@ -573,13 +630,15 @@ def build_trl_rollout_func(
     max_completion_length: int = 4096,
     temperature: float = 1.0,
     top_p: float = 0.95,
-    rollout_batch_size: int = 16,
+    rollout_batch_size: int = 4,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     tool_call_format: Literal["auto", "xml", "granite"] = "auto",
     reasoning_effort: Literal["full", "low"] = "full",
     scenario_lookup: dict[str, ScenarioSpec] | None = None,
+    scenario_pool: dict[str, list[ScenarioSpec]] | None = None,
 ) -> Callable[[list[Any], Any], dict[str, Any]]:
     """Build a batched, turn-synchronized TRL GRPOTrainer ``rollout_func`` with real logprobs."""
+    pool_cursors: dict[str, int] = {}
 
     def _rollout_func(prompts: list[Any], trainer: Any) -> dict[str, Any]:
         prompt_ids_all: list[list[int]] = []
@@ -596,19 +655,47 @@ def build_trl_rollout_func(
         pad_id = getattr(tokenizer, "pad_token_id", None)
         fallback_tok = int(eos_id if eos_id is not None else (pad_id if pad_id is not None else 0))
         step_size = max(1, rollout_batch_size)
+
+        # Resolve per-prompt (seed, scenario) before chunking so contiguous GRPO groups (size G)
+        # evaluate against the exact same world while duplicate prompts cycle across distinct seeds.
+        user_texts = [_extract_user_prompt_text(p) for p in prompts]
+        raw_num_gens = getattr(getattr(trainer, "args", None), "num_generations", None)
+        group_cap = int(raw_num_gens) if isinstance(raw_num_gens, int) and raw_num_gens > 0 else 0
+        resolved_pairs: list[tuple[int, ScenarioSpec | None]] = []
+        idx = 0
+        while idx < len(user_texts):
+            u_text = user_texts[idx]
+            run_end = idx + 1
+            while run_end < len(user_texts) and user_texts[run_end] == u_text:
+                if group_cap > 0 and (run_end - idx) >= group_cap:
+                    break
+                run_end += 1
+            if scenario_pool is not None and u_text in scenario_pool and scenario_pool[u_text]:
+                pool = scenario_pool[u_text]
+                cursor = pool_cursors.get(u_text, 0) % len(pool)
+                pool_cursors[u_text] = (cursor + 1) % len(pool)
+                chosen_sc = pool[cursor]
+                for _ in range(idx, run_end):
+                    resolved_pairs.append((chosen_sc.seed, chosen_sc))
+            else:
+                for pos in range(idx, run_end):
+                    resolved_pairs.append(
+                        _resolve_scenario_for_prompt(
+                            u_text,
+                            fallback_seed=pos,
+                            scenario_lookup=scenario_lookup,
+                        )
+                    )
+            idx = run_end
+
         for chunk_start in range(0, len(prompts), step_size):
             chunk = prompts[chunk_start : chunk_start + step_size]
             envs: list[MCPDataPrepEnv] = []
             try:
                 states: list[dict[str, Any]] = []
-                for local_idx, prompt_msgs in enumerate(chunk):
+                for local_idx, _prompt_msgs in enumerate(chunk):
                     global_idx = chunk_start + local_idx
-                    user_text = _extract_user_prompt_text(prompt_msgs)
-                    resolved_seed, resolved_sc = _resolve_scenario_for_prompt(
-                        user_text,
-                        fallback_seed=global_idx,
-                        scenario_lookup=scenario_lookup,
-                    )
+                    resolved_seed, resolved_sc = resolved_pairs[global_idx]
                     active_pack = (
                         resolved_sc.domain_pack if resolved_sc is not None else domain_pack
                     )
@@ -784,8 +871,8 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         resolved_resume = resolve_resume_checkpoint(
             config.output_dir, config.resume_from_checkpoint, must_exist=False
         )
-        resolved_optim = config.optim or (
-            "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
+        resolved_optim = resolve_runtime_optimizer(
+            config.optim, training_mode=config.training_mode, check_available=False
         )
         return {
             "mode": "dry_run",
@@ -798,20 +885,71 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             "loss_mask_values": sorted(mask_values),
         }
 
-    # Lazy GPU / training imports so CPU validation and pytest never require CUDA.
-    import torch
-    from datasets import load_dataset
-    from trl import GRPOConfig, GRPOTrainer
+    if not config.train_jsonl.is_file():
+        raise FileNotFoundError(f"Training dataset not found: {config.train_jsonl}")
 
+    resolved_optim = resolve_runtime_optimizer(
+        config.optim, training_mode=config.training_mode, check_available=True
+    )
     resume_ckpt = resolve_resume_checkpoint(
         config.output_dir, config.resume_from_checkpoint, must_exist=True
     )
-    resolved_optim = config.optim or (
-        "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
-    )
+
+    # Lazy GPU imports; import Unsloth BEFORE trl/transformers/peft so its patches take effect.
+    import torch
 
     is_adapter = is_peft_adapter_dir(config.model_name)
     dtype = torch.bfloat16 if config.bf16 else torch.float32
+    loaded_with_unsloth = False
+
+    if config.training_mode == "lora" and config.use_unsloth:
+        try:
+            from unsloth import FastLanguageModel
+
+            model, tokenizer = FastLanguageModel.from_pretrained(
+                model_name=config.model_name,
+                max_seq_length=config.max_seq_length,
+                load_in_4bit=False,
+                fast_inference=False,
+            )
+            if not is_adapter and not hasattr(model, "peft_config"):
+                model = FastLanguageModel.get_peft_model(
+                    model,
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    use_gradient_checkpointing="unsloth",
+                    random_state=config.seed,
+                )
+            else:
+                for_training = getattr(FastLanguageModel, "for_training", None)
+                if callable(for_training):
+                    for_training(model)
+            loaded_with_unsloth = True
+        except (
+            ImportError,
+            NotImplementedError,
+            ValueError,
+            RuntimeError,
+            KeyError,
+            AttributeError,
+            TypeError,
+        ) as exc:
+            print(
+                json.dumps(
+                    {
+                        "event": "unsloth_fallback",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                ),
+                flush=True,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            loaded_with_unsloth = False
+
+    from datasets import load_dataset
+    from trl import GRPOConfig, GRPOTrainer
 
     if config.training_mode == "full":
         if is_adapter:
@@ -827,88 +965,40 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
         )
         prepare_model_for_gradient_checkpointing(model, is_peft_base=False)
-    else:
-        loaded_with_unsloth = False
-        if config.use_unsloth:
+    elif not loaded_with_unsloth:
+        from peft import LoraConfig, PeftModel, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        if is_adapter:
+            base_model_name = read_adapter_base_model(config.model_name)
             try:
-                from unsloth import FastLanguageModel
-
-                model, tokenizer = FastLanguageModel.from_pretrained(
-                    model_name=config.model_name,
-                    max_seq_length=config.max_seq_length,
-                    load_in_4bit=False,
-                    fast_inference=False,
-                )
-                if not is_adapter and not hasattr(model, "peft_config"):
-                    model = FastLanguageModel.get_peft_model(
-                        model,
-                        r=config.lora_r,
-                        lora_alpha=config.lora_alpha,
-                        target_modules=config.lora_target_modules,
-                        use_gradient_checkpointing="unsloth",
-                        random_state=config.seed,
-                    )
-                else:
-                    for_training = getattr(FastLanguageModel, "for_training", None)
-                    if callable(for_training):
-                        for_training(model)
-                loaded_with_unsloth = True
-            except (
-                ImportError,
-                NotImplementedError,
-                ValueError,
-                RuntimeError,
-                KeyError,
-                AttributeError,
-                TypeError,
-            ) as exc:
-                print(
-                    json.dumps(
-                        {
-                            "event": "unsloth_fallback",
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    ),
-                    flush=True,
-                )
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                loaded_with_unsloth = False
-
-        if not loaded_with_unsloth:
-            from peft import LoraConfig, PeftModel, get_peft_model
-            from transformers import AutoModelForCausalLM, AutoTokenizer
-
-            if is_adapter:
-                base_model_name = read_adapter_base_model(config.model_name)
-                try:
-                    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-                except (OSError, ValueError):
-                    tokenizer = AutoTokenizer.from_pretrained(base_model_name)
-                base_model = AutoModelForCausalLM.from_pretrained(
-                    base_model_name,
-                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
-                )
-                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
-                model = PeftModel.from_pretrained(
-                    base_model,
-                    config.model_name,
-                    is_trainable=True,
-                )
-            else:
                 tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-                base_model = AutoModelForCausalLM.from_pretrained(
-                    config.model_name,
-                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
-                )
-                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
-                lora_cfg = LoraConfig(
-                    r=config.lora_r,
-                    lora_alpha=config.lora_alpha,
-                    target_modules=config.lora_target_modules,
-                    task_type="CAUSAL_LM",
-                )
-                model = get_peft_model(base_model, lora_cfg)
+            except (OSError, ValueError):
+                tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+            )
+            prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+            model = PeftModel.from_pretrained(
+                base_model,
+                config.model_name,
+                is_trainable=True,
+            )
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.model_name,
+                **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+            )
+            prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+            lora_cfg = LoraConfig(
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(base_model, lora_cfg)
 
     configure_tokenizer_for_training(
         tokenizer,
@@ -922,32 +1012,35 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     extra_cols = [c for c in dataset.column_names if c not in keep_cols]
     if extra_cols:
         dataset = dataset.remove_columns(extra_cols)
-    scenario_lookup = (
-        load_scenario_lookup(config.train_jsonl) if config.train_jsonl.exists() else None
-    )
-    grpo_args = build_filtered_hf_config(
-        GRPOConfig,
-        {
-            "output_dir": str(config.output_dir),
-            "learning_rate": config.learning_rate,
-            "per_device_train_batch_size": config.per_device_train_batch_size,
-            "gradient_accumulation_steps": config.gradient_accumulation_steps,
-            "num_generations": config.num_generations,
-            "max_prompt_length": config.max_prompt_length,
-            "max_completion_length": config.max_completion_length,
-            "temperature": config.rollout_temperature,
-            "top_p": config.rollout_top_p,
-            "num_train_epochs": config.num_train_epochs,
-            "bf16": config.bf16,
-            "optim": resolved_optim,
-            "save_strategy": config.save_strategy,
-            "save_steps": config.save_steps,
-            "save_total_limit": config.save_total_limit,
-            "save_safetensors": config.save_safetensors,
-            "logging_steps": config.logging_steps,
-            "seed": config.seed,
-        },
-    )
+    scenario_pool = load_scenario_pool(config.train_jsonl) if config.train_jsonl.exists() else None
+    use_hf_gc = not loaded_with_unsloth
+    grpo_kwargs: dict[str, Any] = {
+        "output_dir": str(config.output_dir),
+        "learning_rate": config.learning_rate,
+        "per_device_train_batch_size": config.per_device_train_batch_size,
+        "gradient_accumulation_steps": config.gradient_accumulation_steps,
+        "num_generations": config.num_generations,
+        "max_prompt_length": config.max_prompt_length,
+        "max_completion_length": config.max_completion_length,
+        "temperature": config.rollout_temperature,
+        "top_p": config.rollout_top_p,
+        "num_train_epochs": config.num_train_epochs,
+        "bf16": config.bf16,
+        "optim": resolved_optim,
+        "gradient_checkpointing": use_hf_gc,
+        "activation_checkpointing": use_hf_gc,
+        "save_strategy": config.save_strategy,
+        "save_steps": config.save_steps,
+        "save_total_limit": config.save_total_limit,
+        "save_safetensors": config.save_safetensors,
+        "logging_steps": config.logging_steps,
+        "report_to": config.report_to,
+        "seed": config.seed,
+    }
+    if use_hf_gc:
+        grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+        grpo_kwargs["activation_checkpointing_kwargs"] = {"use_reentrant": False}
+    grpo_args = build_filtered_hf_config(GRPOConfig, grpo_kwargs)
     wall_guard = (
         WallTimeGuard(config.max_wall_time_hours)
         if config.max_wall_time_hours is not None
@@ -969,7 +1062,7 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             domain_pack=config.domain_pack,
             tool_call_format=config.tool_call_format,
             reasoning_effort=config.reasoning_effort,
-            scenario_lookup=scenario_lookup,
+            scenario_pool=scenario_pool,
         ),
         args=grpo_args,
         train_dataset=dataset,
@@ -999,7 +1092,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
     parser.add_argument("--num-generations", type=int, default=16)
-    parser.add_argument("--rollout-batch-size", type=int, default=16)
+    parser.add_argument("--rollout-batch-size", type=int, default=4)
     parser.add_argument("--rollout-temperature", type=float, default=1.0)
     parser.add_argument("--rollout-top-p", type=float, default=0.95)
     parser.add_argument("--rollout-max-new-tokens", type=int, default=2048)
@@ -1034,6 +1127,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=10,
         help="Log training metrics every N optimizer steps (default: 10).",
+    )
+    parser.add_argument(
+        "--report-to",
+        type=str,
+        default="none",
+        help="Metric tracker backend ('none', 'wandb', 'tensorboard'; default: 'none').",
     )
     parser.add_argument(
         "--resume-from-checkpoint",
@@ -1076,6 +1175,7 @@ def main(argv: list[str] | None = None) -> None:
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         logging_steps=args.logging_steps,
+        report_to=args.report_to,
         resume_from_checkpoint=args.resume_from_checkpoint,
         max_wall_time_hours=args.max_wall_time_hours,
     )

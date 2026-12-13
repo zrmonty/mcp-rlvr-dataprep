@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import importlib.util
 import inspect
 import json
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -281,13 +283,25 @@ def read_adapter_base_model(adapter_dir: str | Path) -> str:
 
 
 def prepare_model_for_gradient_checkpointing(model: Any, *, is_peft_base: bool = False) -> None:
-    """Configure gradient checkpointing safely for full FT or frozen-base PEFT training."""
-    model_cfg = getattr(model, "config", None)
-    if model_cfg is not None and hasattr(model_cfg, "use_cache"):
-        model_cfg.use_cache = False
+    """Configure gradient/activation checkpointing safely for full FT or frozen-base PEFT."""
+    seen_cfgs: set[int] = set()
+    for candidate in (
+        getattr(model, "config", None),
+        getattr(getattr(getattr(model, "base_model", None), "model", None), "config", None),
+    ):
+        if candidate is not None and id(candidate) not in seen_cfgs:
+            seen_cfgs.add(id(candidate))
+            if hasattr(candidate, "use_cache"):
+                candidate.use_cache = False
 
+    ac_enable = getattr(model, "activation_checkpointing_enable", None)
     gc_enable = getattr(model, "gradient_checkpointing_enable", None)
-    if callable(gc_enable):
+    if callable(ac_enable):
+        try:
+            ac_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        except TypeError:
+            ac_enable()
+    elif callable(gc_enable):
         try:
             gc_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         except TypeError:
@@ -297,6 +311,149 @@ def prepare_model_for_gradient_checkpointing(model: Any, *, is_peft_base: bool =
         enable_inputs = getattr(model, "enable_input_require_grads", None)
         if callable(enable_inputs):
             enable_inputs()
+
+
+@contextlib.contextmanager
+def inference_mode_for_generation(model: Any) -> Iterator[None]:
+    """Temporarily toggle eval, use_cache=True, and disable checkpointing during generation."""
+    was_training: bool | None = getattr(model, "training", None)
+    eval_fn = getattr(model, "eval", None)
+    train_fn = getattr(model, "train", None)
+
+    saved_cache_cfgs: list[tuple[Any, Any]] = []
+    seen_cfgs: set[int] = set()
+    for candidate in (
+        getattr(model, "config", None),
+        getattr(getattr(getattr(model, "base_model", None), "model", None), "config", None),
+    ):
+        if (
+            candidate is not None
+            and id(candidate) not in seen_cfgs
+            and hasattr(candidate, "use_cache")
+        ):
+            seen_cfgs.add(id(candidate))
+            saved_cache_cfgs.append((candidate, candidate.use_cache))
+
+    is_unsloth = bool(getattr(model, "_unsloth_patched", False)) or bool(
+        getattr(getattr(model, "config", None), "_unsloth_gradient_checkpointing", False)
+    )
+    restore_ckpt_fn: Callable[[], None] | None = None
+
+    try:
+        if callable(eval_fn):
+            eval_fn()
+        for cfg, _prev in saved_cache_cfgs:
+            cfg.use_cache = True
+
+        if not is_unsloth:
+            if (
+                bool(getattr(model, "is_activation_checkpointing", False))
+                and callable(getattr(model, "activation_checkpointing_disable", None))
+                and callable(getattr(model, "activation_checkpointing_enable", None))
+            ):
+                model.activation_checkpointing_disable()
+
+                def _restore_ac() -> None:
+                    try:
+                        model.activation_checkpointing_enable(
+                            activation_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        model.activation_checkpointing_enable()
+
+                restore_ckpt_fn = _restore_ac
+            elif (
+                bool(getattr(model, "is_gradient_checkpointing", False))
+                and callable(getattr(model, "gradient_checkpointing_disable", None))
+                and callable(getattr(model, "gradient_checkpointing_enable", None))
+            ):
+                model.gradient_checkpointing_disable()
+
+                def _restore_gc() -> None:
+                    try:
+                        model.gradient_checkpointing_enable(
+                            gradient_checkpointing_kwargs={"use_reentrant": False}
+                        )
+                    except TypeError:
+                        model.gradient_checkpointing_enable()
+
+                restore_ckpt_fn = _restore_gc
+
+        yield
+    finally:
+        if restore_ckpt_fn is not None:
+            restore_ckpt_fn()
+        for cfg, prev in saved_cache_cfgs:
+            cfg.use_cache = prev
+        if was_training is not None and callable(train_fn):
+            train_fn(bool(was_training))
+
+
+def resolve_runtime_optimizer(
+    requested_optim: str | None,
+    *,
+    training_mode: Literal["lora", "full"],
+    check_available: bool = True,
+) -> str:
+    """Resolve optimizer safely, guarding missing bitsandbytes in full-FT runs."""
+    target = requested_optim or ("adamw_bnb_8bit" if training_mode == "full" else "adamw_torch")
+    if not check_available:
+        return target
+    if "bnb" in target.lower() and importlib.util.find_spec("bitsandbytes") is None:
+        if requested_optim is not None:
+            raise ImportError(
+                f"Requested optimizer '{target}' requires bitsandbytes. "
+                "Install it (e.g. `uv pip install bitsandbytes`) or pass `--optim adafactor`."
+            )
+        print(
+            json.dumps(
+                {
+                    "event": "optimizer_fallback",
+                    "requested": target,
+                    "fallback": "adafactor",
+                    "reason": "bitsandbytes_not_installed",
+                }
+            ),
+            flush=True,
+        )
+        return "adafactor"
+    return target
+
+
+_CKPT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def resolve_latest_checkpoint_dir(
+    output_dir: Path,
+    resume_from_checkpoint: str | None,
+    *,
+    must_exist: bool = True,
+) -> str | None:
+    """Resolve explicit checkpoint path or latest complete ``checkpoint-N`` under ``output_dir``."""
+    if resume_from_checkpoint is None or not resume_from_checkpoint.strip():
+        return None
+    raw = resume_from_checkpoint.strip()
+    if raw.lower() == "latest":
+        if not output_dir.exists():
+            return None
+        candidates: list[tuple[int, Path]] = []
+        for entry in output_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            match = _CKPT_DIR_RE.match(entry.name)
+            if match is not None:
+                candidates.append((int(match.group(1)), entry))
+        if not candidates:
+            return None
+        complete = [item for item in candidates if (item[1] / "trainer_state.json").is_file()]
+        chosen = complete if complete else candidates
+        chosen.sort(key=lambda item: item[0])
+        return str(chosen[-1][1])
+
+    explicit = Path(raw)
+    if must_exist and not explicit.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {explicit}")
+    return str(explicit)
 
 
 def sync_model_pad_token_id(model: Any, tokenizer: Any) -> None:

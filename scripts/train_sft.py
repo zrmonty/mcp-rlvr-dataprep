@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +22,8 @@ from mcp_rlvr.core.training_utils import (
     prepare_messages_for_tokenizer,
     prepare_model_for_gradient_checkpointing,
     read_adapter_base_model,
+    resolve_latest_checkpoint_dir,
+    resolve_runtime_optimizer,
     sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
@@ -65,13 +66,11 @@ class SFTWarmupConfig(BaseModel):
     save_total_limit: int = Field(default=4, ge=1, le=20)
     save_safetensors: bool = True
     logging_steps: int = Field(default=10, ge=1, le=100)
+    report_to: str = "none"
     resume_from_checkpoint: str | None = None
     max_wall_time_hours: float | None = Field(default=None, gt=0.0, le=168.0)
     use_unsloth: bool = True
     seed: int = 42
-
-
-_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
 
 
 def resolve_resume_checkpoint(
@@ -81,28 +80,11 @@ def resolve_resume_checkpoint(
     must_exist: bool = True,
 ) -> str | None:
     """Resolve an explicit checkpoint path or 'latest' step checkpoint under output_dir."""
-    if resume_from_checkpoint is None or not resume_from_checkpoint.strip():
-        return None
-    raw = resume_from_checkpoint.strip()
-    if raw.lower() == "latest":
-        if not output_dir.exists():
-            return None
-        candidates: list[tuple[int, Path]] = []
-        for entry in output_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            match = _CHECKPOINT_DIR_RE.match(entry.name)
-            if match is not None:
-                candidates.append((int(match.group(1)), entry))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: item[0])
-        return str(candidates[-1][1])
-
-    explicit = Path(raw)
-    if must_exist and not explicit.exists():
-        raise FileNotFoundError(f"Checkpoint path does not exist: {explicit}")
-    return str(explicit)
+    return resolve_latest_checkpoint_dir(
+        output_dir,
+        resume_from_checkpoint,
+        must_exist=must_exist,
+    )
 
 
 def build_sample_sft_messages(
@@ -136,10 +118,10 @@ def build_sample_sft_messages(
 
 def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[str, Any]:
     """Validate configuration or execute Unsloth + TRL SFTTrainer warmup."""
-    resolved_optim = config.optim or (
-        "adamw_bnb_8bit" if config.training_mode == "full" else "adamw_torch"
-    )
     if dry_run:
+        resolved_optim = resolve_runtime_optimizer(
+            config.optim, training_mode=config.training_mode, check_available=False
+        )
         sample_seed = 20 if config.domain_pack == "ria_extended" else 0
         sample = build_sample_sft_messages(
             seed=sample_seed,
@@ -158,17 +140,70 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
             "sample_roles": [m["role"] for m in sample],
         }
 
-    # Lazy GPU / TRL imports so CPU validation and pytest never require CUDA.
-    import torch
-    from datasets import load_dataset
-    from trl import SFTConfig, SFTTrainer
+    if not config.train_jsonl.is_file():
+        raise FileNotFoundError(f"Training dataset not found: {config.train_jsonl}")
 
+    resolved_optim = resolve_runtime_optimizer(
+        config.optim, training_mode=config.training_mode, check_available=True
+    )
     resume_ckpt = resolve_resume_checkpoint(
         config.output_dir, config.resume_from_checkpoint, must_exist=True
     )
 
+    # Lazy GPU imports; import Unsloth BEFORE trl/transformers/peft so its patches take effect.
+    import torch
+
     is_adapter = is_peft_adapter_dir(config.model_name)
     dtype = torch.bfloat16 if config.bf16 else torch.float32
+    loaded_with_unsloth = False
+
+    if config.training_mode == "lora" and config.use_unsloth:
+        try:
+            from unsloth import FastLanguageModel
+
+            model, tokenizer = FastLanguageModel.from_pretrained(
+                model_name=config.model_name,
+                max_seq_length=config.max_seq_length,
+                load_in_4bit=False,
+            )
+            if not is_adapter and not hasattr(model, "peft_config"):
+                model = FastLanguageModel.get_peft_model(
+                    model,
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    use_gradient_checkpointing="unsloth",
+                    random_state=config.seed,
+                )
+            else:
+                for_training = getattr(FastLanguageModel, "for_training", None)
+                if callable(for_training):
+                    for_training(model)
+            loaded_with_unsloth = True
+        except (
+            ImportError,
+            NotImplementedError,
+            ValueError,
+            RuntimeError,
+            KeyError,
+            AttributeError,
+            TypeError,
+        ) as exc:
+            print(
+                json.dumps(
+                    {
+                        "event": "unsloth_fallback",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                ),
+                flush=True,
+            )
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            loaded_with_unsloth = False
+
+    from datasets import load_dataset
+    from trl import SFTConfig, SFTTrainer
 
     if config.training_mode == "full":
         if is_adapter:
@@ -184,87 +219,40 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
             **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
         )
         prepare_model_for_gradient_checkpointing(model, is_peft_base=False)
-    else:
-        loaded_with_unsloth = False
-        if config.use_unsloth:
+    elif not loaded_with_unsloth:
+        from peft import LoraConfig, PeftModel, get_peft_model
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        if is_adapter:
+            base_model_name = read_adapter_base_model(config.model_name)
             try:
-                from unsloth import FastLanguageModel
-
-                model, tokenizer = FastLanguageModel.from_pretrained(
-                    model_name=config.model_name,
-                    max_seq_length=config.max_seq_length,
-                    load_in_4bit=False,
-                )
-                if not is_adapter and not hasattr(model, "peft_config"):
-                    model = FastLanguageModel.get_peft_model(
-                        model,
-                        r=config.lora_r,
-                        lora_alpha=config.lora_alpha,
-                        target_modules=config.lora_target_modules,
-                        use_gradient_checkpointing="unsloth",
-                        random_state=config.seed,
-                    )
-                else:
-                    for_training = getattr(FastLanguageModel, "for_training", None)
-                    if callable(for_training):
-                        for_training(model)
-                loaded_with_unsloth = True
-            except (
-                ImportError,
-                NotImplementedError,
-                ValueError,
-                RuntimeError,
-                KeyError,
-                AttributeError,
-                TypeError,
-            ) as exc:
-                print(
-                    json.dumps(
-                        {
-                            "event": "unsloth_fallback",
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    ),
-                    flush=True,
-                )
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                loaded_with_unsloth = False
-
-        if not loaded_with_unsloth:
-            from peft import LoraConfig, PeftModel, get_peft_model
-            from transformers import AutoModelForCausalLM, AutoTokenizer
-
-            if is_adapter:
-                base_model_name = read_adapter_base_model(config.model_name)
-                try:
-                    tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-                except (OSError, ValueError):
-                    tokenizer = AutoTokenizer.from_pretrained(base_model_name)
-                base_model = AutoModelForCausalLM.from_pretrained(
-                    base_model_name,
-                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
-                )
-                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
-                model = PeftModel.from_pretrained(
-                    base_model,
-                    config.model_name,
-                    is_trainable=True,
-                )
-            else:
                 tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-                base_model = AutoModelForCausalLM.from_pretrained(
-                    config.model_name,
-                    **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
-                )
-                prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
-                lora_cfg = LoraConfig(
-                    r=config.lora_r,
-                    lora_alpha=config.lora_alpha,
-                    target_modules=config.lora_target_modules,
-                    task_type="CAUSAL_LM",
-                )
-                model = get_peft_model(base_model, lora_cfg)
+            except (OSError, ValueError):
+                tokenizer = AutoTokenizer.from_pretrained(base_model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                base_model_name,
+                **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+            )
+            prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+            model = PeftModel.from_pretrained(
+                base_model,
+                config.model_name,
+                is_trainable=True,
+            )
+        else:
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.model_name,
+                **from_pretrained_dtype_kwargs(AutoModelForCausalLM.from_pretrained, dtype),
+            )
+            prepare_model_for_gradient_checkpointing(base_model, is_peft_base=True)
+            lora_cfg = LoraConfig(
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(base_model, lora_cfg)
 
     configure_tokenizer_for_training(
         tokenizer,
@@ -293,27 +281,31 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         dataset = dataset.map(
             lambda row: {"messages": prepare_messages_for_tokenizer(row["messages"], tokenizer)}
         )
-    sft_args = build_filtered_hf_config(
-        SFTConfig,
-        {
-            "output_dir": str(config.output_dir),
-            "per_device_train_batch_size": config.per_device_train_batch_size,
-            "gradient_accumulation_steps": config.gradient_accumulation_steps,
-            "learning_rate": config.learning_rate,
-            "num_train_epochs": config.num_train_epochs,
-            "bf16": config.bf16,
-            "optim": resolved_optim,
-            "max_length": config.max_seq_length,
-            "assistant_only_loss": has_gen_tags,
-            "save_strategy": config.save_strategy,
-            "save_steps": config.save_steps,
-            "save_total_limit": config.save_total_limit,
-            "save_safetensors": config.save_safetensors,
-            "logging_steps": config.logging_steps,
-            "seed": config.seed,
-        },
-        warmup_ratio=config.warmup_ratio,
-    )
+    use_hf_gc = not loaded_with_unsloth
+    sft_kwargs: dict[str, Any] = {
+        "output_dir": str(config.output_dir),
+        "per_device_train_batch_size": config.per_device_train_batch_size,
+        "gradient_accumulation_steps": config.gradient_accumulation_steps,
+        "learning_rate": config.learning_rate,
+        "num_train_epochs": config.num_train_epochs,
+        "bf16": config.bf16,
+        "optim": resolved_optim,
+        "max_length": config.max_seq_length,
+        "assistant_only_loss": has_gen_tags,
+        "gradient_checkpointing": use_hf_gc,
+        "activation_checkpointing": use_hf_gc,
+        "save_strategy": config.save_strategy,
+        "save_steps": config.save_steps,
+        "save_total_limit": config.save_total_limit,
+        "save_safetensors": config.save_safetensors,
+        "logging_steps": config.logging_steps,
+        "report_to": config.report_to,
+        "seed": config.seed,
+    }
+    if use_hf_gc:
+        sft_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+        sft_kwargs["activation_checkpointing_kwargs"] = {"use_reentrant": False}
+    sft_args = build_filtered_hf_config(SFTConfig, sft_kwargs, warmup_ratio=config.warmup_ratio)
     wall_guard = (
         WallTimeGuard(config.max_wall_time_hours)
         if config.max_wall_time_hours is not None
@@ -378,6 +370,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Log training metrics every N optimizer steps (default: 10).",
     )
     parser.add_argument(
+        "--report-to",
+        type=str,
+        default="none",
+        help="Metric tracker backend ('none', 'wandb', 'tensorboard'; default: 'none').",
+    )
+    parser.add_argument(
         "--resume-from-checkpoint",
         type=str,
         default=None,
@@ -415,6 +413,7 @@ def main(argv: list[str] | None = None) -> None:
         save_steps=args.save_steps,
         save_total_limit=args.save_total_limit,
         logging_steps=args.logging_steps,
+        report_to=args.report_to,
         resume_from_checkpoint=args.resume_from_checkpoint,
         max_wall_time_hours=args.max_wall_time_hours,
         use_unsloth=not args.no_unsloth,
