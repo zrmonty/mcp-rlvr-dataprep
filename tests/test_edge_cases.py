@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from datetime import date
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.gateway_sim import GatewayMiddleware
@@ -26,7 +28,19 @@ from mcp_rlvr.domains.wealthtech.world import build_world
 from mcp_rlvr.verifier.compliance import run_compliance_check
 from mcp_rlvr.verifier.grounding import run_grounding_check
 from mcp_rlvr.verifier.rubric import verify_trajectory
-from scripts.train_grpo import build_trl_rollout_func
+from scripts.train_grpo import (
+    GRPOTrainingConfig,
+    build_trl_rollout_func,
+    run_training,
+)
+from scripts.train_grpo import _parse_args as parse_grpo_args
+from scripts.train_grpo import resolve_resume_checkpoint as resolve_grpo_checkpoint
+from scripts.train_sft import (
+    SFTWarmupConfig,
+    run_sft_warmup,
+)
+from scripts.train_sft import _parse_args as parse_sft_args
+from scripts.train_sft import resolve_resume_checkpoint as resolve_sft_checkpoint
 
 
 class _DummyTensor:
@@ -424,3 +438,103 @@ def test_negative_cash_flow_decimal_threshold() -> None:
         assert Decimal(cf_val.replace("$", "")) <= Decimal("-50000.00")
     finally:
         bundle.close()
+
+
+def test_checkpoint_cadence_cli_and_resume_resolution(tmp_path: Path) -> None:
+    """Verify 50-100 step checkpointing defaults, bounds, CLI flags, and latest resume."""
+    sft_default = SFTWarmupConfig()
+    grpo_default = GRPOTrainingConfig()
+    for cfg in (sft_default, grpo_default):
+        assert cfg.save_strategy == "steps"
+        assert cfg.save_steps == 50
+        assert 50 <= cfg.save_steps <= 100
+        assert cfg.save_total_limit == 4
+        assert cfg.save_safetensors is True
+        assert cfg.logging_steps == 10
+        assert cfg.resume_from_checkpoint is None
+
+    for valid_steps in (50, 75, 100):
+        assert SFTWarmupConfig(save_steps=valid_steps).save_steps == valid_steps
+        assert GRPOTrainingConfig(save_steps=valid_steps).save_steps == valid_steps
+
+    for invalid_steps in (25, 500):
+        with pytest.raises(ValidationError):
+            SFTWarmupConfig(save_steps=invalid_steps)
+        with pytest.raises(ValidationError):
+            GRPOTrainingConfig(save_steps=invalid_steps)
+
+    argv = [
+        "--save-steps",
+        "100",
+        "--save-total-limit",
+        "5",
+        "--logging-steps",
+        "20",
+        "--resume-from-checkpoint",
+        "latest",
+    ]
+    sft_ns = parse_sft_args(argv)
+    sft_cli_cfg = SFTWarmupConfig(
+        save_steps=sft_ns.save_steps,
+        save_total_limit=sft_ns.save_total_limit,
+        logging_steps=sft_ns.logging_steps,
+        resume_from_checkpoint=sft_ns.resume_from_checkpoint,
+    )
+    assert sft_cli_cfg.save_steps == 100
+    assert sft_cli_cfg.save_total_limit == 5
+    assert sft_cli_cfg.logging_steps == 20
+    assert sft_cli_cfg.resume_from_checkpoint == "latest"
+
+    grpo_ns = parse_grpo_args(argv)
+    grpo_cli_cfg = GRPOTrainingConfig(
+        save_steps=grpo_ns.save_steps,
+        save_total_limit=grpo_ns.save_total_limit,
+        logging_steps=grpo_ns.logging_steps,
+        resume_from_checkpoint=grpo_ns.resume_from_checkpoint,
+    )
+    assert grpo_cli_cfg.save_steps == 100
+    assert grpo_cli_cfg.save_total_limit == 5
+    assert grpo_cli_cfg.logging_steps == 20
+    assert grpo_cli_cfg.resume_from_checkpoint == "latest"
+
+    # Non-matching entries must be ignored, and missing output_dir must resolve to None
+    missing_dir = tmp_path / "does_not_exist"
+    noise_dir = tmp_path / "noise"
+    noise_dir.mkdir()
+    (noise_dir / "checkpoint-bad").mkdir()
+    (noise_dir / "checkpoint-999").write_text("file not dir", encoding="utf-8")
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    for step in (50, 100, 150):
+        (ckpt_dir / f"checkpoint-{step}").mkdir()
+
+    for resolver in (resolve_sft_checkpoint, resolve_grpo_checkpoint):
+        assert resolver(ckpt_dir, None) is None
+        assert resolver(ckpt_dir, "   ") is None
+        assert resolver(missing_dir, "latest") is None
+        assert resolver(noise_dir, "latest") is None
+        assert resolver(ckpt_dir, "latest") == str(ckpt_dir / "checkpoint-150")
+        assert resolver(ckpt_dir, str(ckpt_dir / "checkpoint-50")) == str(
+            ckpt_dir / "checkpoint-50"
+        )
+        with pytest.raises(FileNotFoundError):
+            resolver(ckpt_dir, str(ckpt_dir / "checkpoint-999"), must_exist=True)
+        assert resolver(ckpt_dir, str(ckpt_dir / "checkpoint-999"), must_exist=False) == str(
+            ckpt_dir / "checkpoint-999"
+        )
+
+    sft_dry = run_sft_warmup(
+        SFTWarmupConfig(output_dir=ckpt_dir, save_steps=75, resume_from_checkpoint="latest"),
+        dry_run=True,
+    )
+    assert sft_dry["config"]["save_strategy"] == "steps"
+    assert sft_dry["config"]["save_steps"] == 75
+    assert sft_dry["resolved_resume_checkpoint"] == str(ckpt_dir / "checkpoint-150")
+
+    grpo_dry = run_training(
+        GRPOTrainingConfig(output_dir=ckpt_dir, save_steps=75, resume_from_checkpoint="latest"),
+        dry_run=True,
+    )
+    assert grpo_dry["config"]["save_strategy"] == "steps"
+    assert grpo_dry["config"]["save_steps"] == 75
+    assert grpo_dry["resolved_resume_checkpoint"] == str(ckpt_dir / "checkpoint-150")

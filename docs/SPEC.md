@@ -107,8 +107,8 @@ Source staleness thresholds (`_STALE_DAYS`): `orion: 3`, `salesforce: 7`, `msgra
 
 ## 5. Phase 3: Training, Evaluation & Sanitization Gate
 - `scripts/generate_dataset.py`: Offline two-pass generator producing 3,000 train and 300 held-out eval `scenarios.jsonl` records.
-- `scripts/train_sft.py`: Unsloth + TRL `SFTTrainer` warmup (`assistant_only_loss=True`).
-- `scripts/train_grpo.py`: Multi-turn TRL `GRPOTrainer` + Unsloth training harness targeting **IBM Granite 4.2 8B** (`G=16` rollouts, Colab H100 80 GB).
+- `scripts/train_sft.py`: Unsloth + TRL `SFTTrainer` warmup (`assistant_only_loss=True`) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
+- `scripts/train_grpo.py`: Multi-turn TRL `GRPOTrainer` + Unsloth training harness targeting **IBM Granite 4.2 8B** (`G=16` rollouts, Colab H100 80 GB) with step-based checkpoint saving every 50–100 steps (`--save-steps 50`, `--save-total-limit 4`, `--resume-from-checkpoint latest`).
 - `scripts/eval_model.py`: Evaluates oracle / model backends over `eval_scenarios.jsonl` plus the deterministic 12-case 6-category behavioral gateway matrix.
 - `adapters/`: Typed `DataBackend` Protocol with SQLite backend and integration stubs for PostgreSQL read-replica, Redis rolling 5-business-day lookahead cache, Salesforce FSC, and Orion Connect.
 - `tests/test_zero_leak_sanitization.py`: Enforces zero proprietary names, legacy internal error prefixes, internal filenames, GUIDs, local machine paths, or secret literals.

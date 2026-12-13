@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -42,7 +43,47 @@ class SFTWarmupConfig(BaseModel):
     )
     train_jsonl: Path = Path("data/train_scenarios.jsonl")
     output_dir: Path = Path("outputs/granite-4.2-8b-sft-warmup")
+    save_strategy: Literal["steps"] = "steps"
+    save_steps: int = Field(default=50, ge=50, le=100)
+    save_total_limit: int = Field(default=4, ge=1, le=20)
+    save_safetensors: bool = True
+    logging_steps: int = Field(default=10, ge=1, le=100)
+    resume_from_checkpoint: str | None = None
     seed: int = 42
+
+
+_CHECKPOINT_DIR_RE = re.compile(r"^checkpoint-(\d+)$")
+
+
+def resolve_resume_checkpoint(
+    output_dir: Path,
+    resume_from_checkpoint: str | None,
+    *,
+    must_exist: bool = True,
+) -> str | None:
+    """Resolve an explicit checkpoint path or 'latest' step checkpoint under output_dir."""
+    if resume_from_checkpoint is None or not resume_from_checkpoint.strip():
+        return None
+    raw = resume_from_checkpoint.strip()
+    if raw.lower() == "latest":
+        if not output_dir.exists():
+            return None
+        candidates: list[tuple[int, Path]] = []
+        for entry in output_dir.iterdir():
+            if not entry.is_dir():
+                continue
+            match = _CHECKPOINT_DIR_RE.match(entry.name)
+            if match is not None:
+                candidates.append((int(match.group(1)), entry))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        return str(candidates[-1][1])
+
+    explicit = Path(raw)
+    if must_exist and not explicit.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {explicit}")
+    return str(explicit)
 
 
 def build_sample_sft_messages(seed: int = 0) -> list[dict[str, str]]:
@@ -69,9 +110,13 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
     """Validate configuration or execute Unsloth + TRL SFTTrainer warmup."""
     if dry_run:
         sample = build_sample_sft_messages(seed=0)
+        resolved_resume = resolve_resume_checkpoint(
+            config.output_dir, config.resume_from_checkpoint, must_exist=False
+        )
         return {
             "mode": "dry_run",
             "config": config.model_dump(mode="json"),
+            "resolved_resume_checkpoint": resolved_resume,
             "sample_message_count": len(sample),
             "sample_roles": [m["role"] for m in sample],
         }
@@ -80,6 +125,10 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
     from datasets import load_dataset
     from trl import SFTConfig, SFTTrainer
     from unsloth import FastLanguageModel
+
+    resume_ckpt = resolve_resume_checkpoint(
+        config.output_dir, config.resume_from_checkpoint, must_exist=True
+    )
 
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=config.model_name,
@@ -106,6 +155,11 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         bf16=config.bf16,
         max_length=config.max_seq_length,
         assistant_only_loss=True,
+        save_strategy=config.save_strategy,
+        save_steps=config.save_steps,
+        save_total_limit=config.save_total_limit,
+        save_safetensors=config.save_safetensors,
+        logging_steps=config.logging_steps,
         seed=config.seed,
     )
     trainer = SFTTrainer(
@@ -114,8 +168,16 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         args=sft_args,
         train_dataset=dataset,
     )
-    trainer.train()
-    return {"mode": "trained", "output_dir": str(config.output_dir)}
+    trainer.train(resume_from_checkpoint=resume_ckpt)
+    trainer.save_model(str(config.output_dir))
+    tokenizer.save_pretrained(str(config.output_dir))
+    return {
+        "mode": "trained",
+        "output_dir": str(config.output_dir),
+        "resumed_from": resume_ckpt,
+        "save_strategy": config.save_strategy,
+        "save_steps": config.save_steps,
+    }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -125,6 +187,30 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-jsonl", type=Path, default=Path("data/train_scenarios.jsonl"))
     parser.add_argument(
         "--output-dir", type=Path, default=Path("outputs/granite-4.2-8b-sft-warmup")
+    )
+    parser.add_argument(
+        "--save-steps",
+        type=int,
+        default=50,
+        help="Save a checkpoint every N optimizer steps (50-100; default: 50).",
+    )
+    parser.add_argument(
+        "--save-total-limit",
+        type=int,
+        default=4,
+        help="Maximum rolling checkpoints to keep in output_dir (default: 4).",
+    )
+    parser.add_argument(
+        "--logging-steps",
+        type=int,
+        default=10,
+        help="Log training metrics every N optimizer steps (default: 10).",
+    )
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        type=str,
+        default=None,
+        help="Checkpoint path or 'latest' to auto-resume from output_dir.",
     )
     return parser.parse_args(argv)
 
@@ -136,6 +222,10 @@ def main(argv: list[str] | None = None) -> None:
         model_name=args.model_name,
         train_jsonl=args.train_jsonl,
         output_dir=args.output_dir,
+        save_steps=args.save_steps,
+        save_total_limit=args.save_total_limit,
+        logging_steps=args.logging_steps,
+        resume_from_checkpoint=args.resume_from_checkpoint,
     )
     print(json.dumps(run_sft_warmup(cfg, dry_run=args.dry_run), indent=2))
 

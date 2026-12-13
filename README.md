@@ -113,7 +113,7 @@ uv run python scripts/train_sft.py --dry-run
 uv run python scripts/train_grpo.py --dry-run
 ```
 
-For GPU training with the optional `train` extra (`uv sync --extra train`), `scripts/train_sft.py` runs `SFTTrainer` with `assistant_only_loss=True` so tool observation tokens stay masked from loss, and `scripts/train_grpo.py` connects `GRPOTrainer` to `MultiTurnRolloutRunner` (`max_turns=6`) and `verify_trajectory()`.
+For GPU training with the optional `train` extra (`uv sync --extra train`), `scripts/train_sft.py` runs `SFTTrainer` with `assistant_only_loss=True` so tool observation tokens stay masked from loss, and `scripts/train_grpo.py` connects `GRPOTrainer` to `MultiTurnRolloutRunner` (`max_turns=6`) and `verify_trajectory()`. Both training scripts save step checkpoints every 50 optimizer steps by default (`--save-steps 50`, configurable from 50 to 100 steps with `--save-total-limit 4`), and `--resume-from-checkpoint latest` picks up from the newest `checkpoint-*` directory if a Colab run resets.
 
 ## Repository Layout
 
