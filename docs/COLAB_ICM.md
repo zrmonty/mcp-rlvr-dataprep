@@ -96,3 +96,13 @@ colab sessions
 ```
 
 Only report completion once `colab sessions` confirms the runtime is stopped and all required checkpoints/eval files are persisted off `/content`.
+
+---
+
+## 6. Granite 4.2 8B Compatibility Notes
+
+- **Minimum `transformers` version:** `transformers>=4.57.1` (`ibm-granite/granite-4.2-8b` uses `GraniteForCausalLM` with `rope_parameters` and `attention_multiplier=0.0078125`).
+- **EOS-loss protection:** Granite 4.2 ships with `pad_token == eos_token == "<|im_end|>"` (`100257`). `configure_tokenizer_for_training()` automatically switches `pad_token` to `<|fim_pad|>` (`100261`) so `SFTTrainer` computes real loss on `<|im_end|>` without resizing embeddings, sets `padding_side="right"` for SFT / `"left"` for GRPO/eval, and clamps `model_max_length=1e30`.
+- **Official decoding recipe:** IBM recommends `temperature=1.0`, `top_p=0.95`, `do_sample=True` across all tasks (avoiding greedy `<think>` loops). Use `--reasoning-effort low` if multi-turn thoughts approach `--rollout-max-new-tokens`.
+- **Unsloth escape hatch:** Pass `--no-unsloth` to `scripts/train_sft.py` or `scripts/train_grpo.py` to force native HuggingFace `GraniteForCausalLM` + `peft.LoraConfig` if Unsloth conflicts with Granite 4.2's muP attention scaling.
+- **vLLM / SGLang serving:** Use `--reasoning-parser granite_thinking_parser --tool-call-parser qwen3_coder`; `scripts/eval.py --backend openai-compat` automatically reconstructs `reasoning_content` + `tool_calls`.

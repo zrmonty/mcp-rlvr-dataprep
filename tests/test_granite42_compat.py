@@ -10,13 +10,19 @@ from typing import Any
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import build_system_prompt
 from mcp_rlvr.core.training_utils import (
+    configure_tokenizer_for_training,
     ensure_assistant_generation_tags,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
+    reconstruct_openai_compat_reply,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
-from scripts.train_grpo import build_trl_rollout_func
+from scripts.eval_model import _parse_args as parse_eval_args
+from scripts.train_grpo import GRPOTrainingConfig, build_trl_rollout_func
+from scripts.train_grpo import _parse_args as parse_grpo_args
+from scripts.train_sft import SFTWarmupConfig
+from scripts.train_sft import _parse_args as parse_sft_args
 
 _GRANITE42_TEMPLATE_EXCERPT = (
     "{%- for message in loop_messages %}\n"
@@ -331,3 +337,138 @@ def test_train_grpo_disables_unsloth_fast_inference_for_hf_rollouts() -> None:
     )
     assert "fast_inference=False" in src
     assert "fast_inference=True" not in src
+
+
+def test_configure_tokenizer_protects_eos_loss_and_clamps_sentinel() -> None:
+    """Verify Granite 4.2 <|im_end|> EOS is separated from <|fim_pad|> and 1e30 is clamped."""
+
+    class _GraniteTok:
+        eos_token = "<|im_end|>"
+        eos_token_id = 100257
+        pad_token = "<|im_end|>"
+        pad_token_id = 100257
+        padding_side = "left"
+        model_max_length = 1e30
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|im_end|>": 100257, "<|fim_pad|>": 100261}
+
+    tok = _GraniteTok()
+    meta = configure_tokenizer_for_training(tok, padding_side="right", max_seq_length=8192)
+    assert tok.eos_token == "<|im_end|>"
+    assert tok.eos_token_id == 100257
+    assert tok.pad_token == "<|fim_pad|>"
+    assert tok.pad_token_id == 100261
+    assert tok.padding_side == "right"
+    assert tok.model_max_length == 131_072
+    assert meta["pad_token_id"] != meta["eos_token_id"]
+
+    # Unrelated tokenizer without <|fim_pad|> keeps its existing pad_token
+    class _OtherTok:
+        eos_token = "</s>"
+        eos_token_id = 2
+        pad_token = "</s>"
+        pad_token_id = 2
+        padding_side = "right"
+        model_max_length = 4096
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"</s>": 2}
+
+    other = _OtherTok()
+    configure_tokenizer_for_training(other, padding_side="left", max_seq_length=8192)
+    assert other.pad_token == "</s>"
+    assert other.padding_side == "left"
+    assert other.model_max_length == 4096
+
+
+def test_reconstruct_openai_compat_reply_for_vllm_sglang_granite42() -> None:
+    """Verify vLLM/SGLang reasoning_content + tool_calls reassembly passes MCPDataPrepEnv."""
+    tool_reply = reconstruct_openai_compat_reply(
+        {
+            "reasoning_content": "Need household brief first.",
+            "content": "",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "get_household_brief",
+                        "arguments": '{"household_id": "HH-00005"}',
+                    }
+                }
+            ],
+        }
+    )
+    assert tool_reply.startswith("<think>\nNeed household brief first.\n</think>\n")
+    assert '"tool_name": "get_household_brief"' in tool_reply
+
+    env = MCPDataPrepEnv(max_turns=6, domain_pack="core_8")
+    try:
+        calls, errs = env._parse_tool_calls(tool_reply)
+        assert not errs and len(calls) == 1
+        assert calls[0].tool_name == "get_household_brief"
+        assert calls[0].arguments == {"household_id": "HH-00005"}
+
+        _, _ = env.reset(5)
+        turns = oracle_action_turns(env.oracle)
+        for t in turns[:-1]:
+            _, _, done, _ = env.step(t)
+            assert not done
+        final_report_only = turns[-1].split("</think>", 1)[1].strip()
+        reassembled = reconstruct_openai_compat_reply(
+            {
+                "reasoning_content": "Verified HH-00005 portfolio and CRM.",
+                "content": final_report_only,
+            }
+        )
+        _, reward, done, _ = env.step(reassembled)
+        assert done is True
+        assert reward == 1.0
+    finally:
+        env.close()
+
+
+def test_granite42_official_decoding_defaults_and_cli_flags() -> None:
+    """Verify official Granite 4.2 decoding defaults, --no-unsloth, and --reasoning-effort."""
+    grpo_cfg = GRPOTrainingConfig()
+    assert grpo_cfg.rollout_temperature == 1.0
+    assert grpo_cfg.rollout_top_p == 0.95
+    assert grpo_cfg.rollout_max_new_tokens == 2048
+    assert grpo_cfg.reasoning_effort == "full"
+    assert grpo_cfg.use_unsloth is True
+
+    sft_cfg = SFTWarmupConfig()
+    assert sft_cfg.use_unsloth is True
+
+    sft_ns = parse_sft_args(["--no-unsloth"])
+    assert sft_ns.no_unsloth is True
+
+    grpo_ns = parse_grpo_args(
+        [
+            "--no-unsloth",
+            "--reasoning-effort",
+            "low",
+            "--rollout-temperature",
+            "1.0",
+            "--rollout-top-p",
+            "0.95",
+            "--rollout-max-new-tokens",
+            "2048",
+        ]
+    )
+    assert grpo_ns.no_unsloth is True
+    assert grpo_ns.reasoning_effort == "low"
+    assert grpo_ns.rollout_top_p == 0.95
+
+    eval_ns = parse_eval_args(
+        ["--reasoning-effort", "low", "--temperature", "1.0", "--top-p", "0.95"]
+    )
+    assert eval_ns.reasoning_effort == "low"
+    assert eval_ns.temperature == 1.0
+    assert eval_ns.top_p == 0.95
+    assert eval_ns.max_new_tokens == 2048
+
+
+def test_pyproject_requires_transformers_457_for_granite42() -> None:
+    """Verify optional [train] dependency pins transformers>=4.57.1 for Granite 4.2."""
+    pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert "transformers>=4.57.1" in pyproject

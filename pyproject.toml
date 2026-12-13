@@ -18,7 +18,7 @@ Repository = "https://github.com/zrmonty/mcp-rlvr-dataprep"
 train = [
     "trl>=0.15",
     "datasets>=3.0",
-    "transformers>=4.49",
+    "transformers>=4.57.1",
     "accelerate>=1.0",
     "peft>=0.14",
 ]

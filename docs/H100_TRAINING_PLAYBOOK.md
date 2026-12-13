@@ -9,6 +9,7 @@ Every long GPU run defaults to saving rolling step checkpoints every 50 optimize
 Follow [COLAB_ICM.md](COLAB_ICM.md) on every Colab session:
 - Always name sessions (`colab new -s <name> --gpu H100`), write checkpoints to durable Google Drive storage (`/content/drive/MyDrive/mcp-rlvr/outputs/...`), and pass `--max-wall-time-hours 22.0` so training saves a final checkpoint and winds down cleanly 2 hours before Colab's 24-hour runtime cutoff.
 - **Always stop the VM immediately** when a stage finishes, fails, winds down, or pauses (`colab stop -s <name>`) and verify zero lingering runtimes with `colab sessions`.
+- **Granite 4.2 8B defaults:** `transformers>=4.57.1`, `temperature=1.0`, `top_p=0.95`, `rollout_max_new_tokens=2048`, automatic `<|fim_pad|>` EOS-loss protection, `--reasoning-effort full|low`, and `--no-unsloth` fallback to native `GraniteForCausalLM` + PEFT.
 
 ---
 

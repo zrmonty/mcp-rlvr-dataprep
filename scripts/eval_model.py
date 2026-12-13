@@ -16,7 +16,12 @@ from mcp_rlvr.core.gateway_sim import GatewayMiddleware
 from mcp_rlvr.core.opa_policy import PrincipalContext
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
 from mcp_rlvr.core.schemas import AuditReport, AuditStatus, ScenarioSpec
-from mcp_rlvr.core.training_utils import normalize_thinking_reply, prepare_messages_for_tokenizer
+from mcp_rlvr.core.training_utils import (
+    apply_chat_template_compat,
+    configure_tokenizer_for_training,
+    normalize_thinking_reply,
+    reconstruct_openai_compat_reply,
+)
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
 
@@ -39,9 +44,15 @@ def _load_eval_scenarios(eval_jsonl: Path, limit: int | None = None) -> list[Sce
 
 
 def _load_hf_local_generator(
-    *, model_path: str, adapter_path: Path | None = None, max_new_tokens: int = 1536
+    *,
+    model_path: str,
+    adapter_path: Path | None = None,
+    max_new_tokens: int = 2048,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    reasoning_effort: Literal["full", "low"] = "full",
 ) -> Any:
-    """Lazy-load a local HF / Peft checkpoint for deterministic H100 evaluation."""
+    """Lazy-load a local HF / Peft checkpoint for Granite 4.2 H100 evaluation."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -52,8 +63,7 @@ def _load_hf_local_generator(
         if adapter_path is None:
             raise
         tokenizer = AutoTokenizer.from_pretrained(model_path)
-    if getattr(tokenizer, "pad_token_id", None) is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    configure_tokenizer_for_training(tokenizer, padding_side="left", max_seq_length=8192)
 
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
     base_model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=dtype)
@@ -71,23 +81,30 @@ def _load_hf_local_generator(
         hf_model.config.use_cache = True
 
     def _generate(messages: list[dict[str, str]]) -> str:
-        prepared = prepare_messages_for_tokenizer(messages, tokenizer)
-        input_ids = tokenizer.apply_chat_template(
-            prepared,
+        input_ids = apply_chat_template_compat(
+            tokenizer,
+            messages,
             tokenize=True,
             add_generation_prompt=True,
             return_tensors="pt",
+            reasoning_effort=reasoning_effort,
         ).to(hf_model.device)
         attention_mask = torch.ones_like(input_ids)
+        gen_kwargs: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "max_new_tokens": max_new_tokens,
+            "pad_token_id": int(tokenizer.pad_token_id),
+            "use_cache": True,
+        }
+        if temperature > 0.0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = temperature
+            gen_kwargs["top_p"] = top_p
+        else:
+            gen_kwargs["do_sample"] = False
         with torch.no_grad():
-            out = hf_model.generate(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                max_new_tokens=max_new_tokens,
-                do_sample=False,
-                pad_token_id=int(tokenizer.pad_token_id),
-                use_cache=True,
-            )
+            out = hf_model.generate(**gen_kwargs)
         new_toks = out[0, input_ids.shape[1] :]
         return normalize_thinking_reply(str(tokenizer.decode(new_toks, skip_special_tokens=True)))
 
@@ -100,17 +117,20 @@ def _openai_compat_chat(
     base_url: str,
     model: str,
     api_key_env: str,
-    temperature: float = 0.0,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    max_tokens: int = 2048,
 ) -> str:
     url = base_url.rstrip("/") + "/chat/completions"
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": 1536,
-        }
-    ).encode("utf-8")
+    body_dict: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if temperature > 0.0:
+        body_dict["top_p"] = top_p
+    payload = json.dumps(body_dict).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     api_key = os.getenv(api_key_env, "").strip()
     if api_key:
@@ -118,7 +138,7 @@ def _openai_compat_chat(
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=60) as resp:
         body = json.loads(resp.read().decode("utf-8"))
-    return str(body["choices"][0]["message"]["content"])
+    return reconstruct_openai_compat_reply(body["choices"][0]["message"])
 
 
 def evaluate_scenarios(
@@ -131,13 +151,24 @@ def evaluate_scenarios(
     adapter_path: Path | None = None,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+    max_new_tokens: int = 2048,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    reasoning_effort: Literal["full", "low"] = "full",
     failure_dump_jsonl: Path | None = None,
     max_failure_dumps: int = 50,
 ) -> dict[str, Any]:
     """Evaluate a policy backend across ``scenarios`` via MCPDataPrepEnv with diagnostics."""
     env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
     local_gen = (
-        _load_hf_local_generator(model_path=model, adapter_path=adapter_path)
+        _load_hf_local_generator(
+            model_path=model,
+            adapter_path=adapter_path,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+        )
         if backend == "hf-local"
         else None
     )
@@ -218,7 +249,13 @@ def evaluate_scenarios(
                         reply = local_gen(messages)
                     else:
                         reply = _openai_compat_chat(
-                            messages, base_url=base_url, model=model, api_key_env=api_key_env
+                            messages,
+                            base_url=base_url,
+                            model=model,
+                            api_key_env=api_key_env,
+                            temperature=temperature,
+                            top_p=top_p,
+                            max_tokens=max_new_tokens,
                         )
                     messages.append({"role": "assistant", "content": reply})
                     last_obs, reward, done, info = env.step(reply)
@@ -581,6 +618,10 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--max-new-tokens", type=int, default=2048)
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--reasoning-effort", choices=["full", "low"], default="full")
     parser.add_argument("--failure-dump-jsonl", type=Path, default=Path("eval_failures.jsonl"))
     parser.add_argument("--no-failure-dump", action="store_true")
     parser.add_argument("--max-failure-dumps", type=int, default=50)
@@ -614,6 +655,10 @@ def main(argv: list[str] | None = None) -> None:
         adapter_path=args.adapter_path,
         domain_pack=args.domain_pack,
         tool_call_format=args.tool_call_format,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        reasoning_effort=args.reasoning_effort,
         failure_dump_jsonl=dump_path,
         max_failure_dumps=args.max_failure_dumps,
     )

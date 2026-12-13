@@ -20,7 +20,9 @@ from mcp_rlvr.core.prompts import build_system_prompt, format_chat_prompt, forma
 from mcp_rlvr.core.schemas import ScenarioSpec
 from mcp_rlvr.core.training_utils import (
     WallTimeGuard,
+    apply_chat_template_compat,
     build_transformers_wall_time_callback,
+    configure_tokenizer_for_training,
     normalize_thinking_reply,
     prepare_messages_for_tokenizer,
 )
@@ -38,8 +40,11 @@ class GRPOTrainingConfig(BaseModel):
     num_generations: int = Field(default=16, ge=2, le=64)
     max_turns: int = Field(default=6, ge=1, le=12)
     rollout_batch_size: int = Field(default=16, ge=1, le=128)
-    rollout_temperature: float = Field(default=0.7, gt=0.0, le=2.0)
-    rollout_max_new_tokens: int = Field(default=1024, ge=64, le=4096)
+    rollout_temperature: float = Field(default=1.0, gt=0.0, le=2.0)
+    rollout_top_p: float = Field(default=0.95, gt=0.0, le=1.0)
+    rollout_max_new_tokens: int = Field(default=2048, ge=64, le=8192)
+    reasoning_effort: Literal["full", "low"] = "full"
+    use_unsloth: bool = True
     max_seq_length: int = 8192
     max_prompt_length: int = 2048
     max_completion_length: int = 4096
@@ -350,6 +355,8 @@ def _generate_turn_batch(
     *,
     max_new_tokens: int,
     temperature: float,
+    top_p: float = 0.95,
+    reasoning_effort: Literal["full", "low"] = "full",
 ) -> list[tuple[str, list[int] | None, list[float] | None]]:
     """Generate one synchronized turn for a batch of active multi-turn conversations."""
     was_training: bool | None = getattr(model, "training", None)
@@ -377,10 +384,12 @@ def _generate_turn_batch(
             if _supports_batched_scored_generate(model, tokenizer):
                 tok_lists: list[list[int]] = [
                     _to_int_list(
-                        tokenizer.apply_chat_template(
-                            prepare_messages_for_tokenizer(msgs, tokenizer),
+                        apply_chat_template_compat(
+                            tokenizer,
+                            msgs,
                             tokenize=True,
                             add_generation_prompt=True,
+                            reasoning_effort=reasoning_effort,
                         )
                     )
                     for msgs in message_batches
@@ -422,6 +431,8 @@ def _generate_turn_batch(
                 }
                 if "use_cache" in gen_params or has_var_kw:
                     gen_kwargs["use_cache"] = True
+                if "top_p" in gen_params or has_var_kw:
+                    gen_kwargs["top_p"] = top_p
 
                 gen_out = model.generate(**gen_kwargs)
                 sequences = getattr(gen_out, "sequences", gen_out)
@@ -463,14 +474,17 @@ def _generate_turn_batch(
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
             wants_scores = "output_scores" in params or has_var_kw
             wants_use_cache = "use_cache" in params or has_var_kw
+            wants_top_p = "top_p" in params or has_var_kw
 
             fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
             for msgs in message_batches:
-                input_ids = tokenizer.apply_chat_template(
-                    prepare_messages_for_tokenizer(msgs, tokenizer),
+                input_ids = apply_chat_template_compat(
+                    tokenizer,
+                    msgs,
                     tokenize=True,
                     add_generation_prompt=True,
                     return_tensors="pt",
+                    reasoning_effort=reasoning_effort,
                 ).to(getattr(model, "device", "cpu"))
                 prompt_len = int(input_ids.shape[1])
                 gen_kwargs = {
@@ -484,6 +498,8 @@ def _generate_turn_batch(
                     gen_kwargs["return_dict_in_generate"] = True
                 if wants_use_cache:
                     gen_kwargs["use_cache"] = True
+                if wants_top_p:
+                    gen_kwargs["top_p"] = top_p
                 gen_out = model.generate(**gen_kwargs)
                 sequences = getattr(gen_out, "sequences", gen_out)
                 scores = getattr(gen_out, "scores", None)
@@ -520,11 +536,13 @@ def build_trl_rollout_func(
     tokenizer: Any,
     *,
     max_turns: int = 6,
-    max_new_tokens_per_turn: int = 1024,
-    temperature: float = 0.7,
+    max_new_tokens_per_turn: int = 2048,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
     rollout_batch_size: int = 16,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+    reasoning_effort: Literal["full", "low"] = "full",
     scenario_lookup: dict[str, ScenarioSpec] | None = None,
 ) -> Callable[[list[Any], Any], dict[str, Any]]:
     """Build a batched, turn-synchronized TRL GRPOTrainer ``rollout_func`` with real logprobs."""
@@ -563,10 +581,12 @@ def build_trl_rollout_func(
                         tool_call_format=tool_call_format,
                     )
                     p_ids = _to_int_list(
-                        tokenizer.apply_chat_template(
-                            prepare_messages_for_tokenizer(chat_prompt, tokenizer),
+                        apply_chat_template_compat(
+                            tokenizer,
+                            chat_prompt,
                             tokenize=True,
                             add_generation_prompt=True,
+                            reasoning_effort=reasoning_effort,
                         )
                     )
                     states.append(
@@ -590,6 +610,8 @@ def build_trl_rollout_func(
                         [st["messages"] for st in active_states],
                         max_new_tokens=max_new_tokens_per_turn,
                         temperature=temperature,
+                        top_p=top_p,
+                        reasoning_effort=reasoning_effort,
                     )
                     for st, (reply_text, tok_ids, tok_lps) in zip(
                         active_states, gen_batch, strict=True
@@ -615,10 +637,12 @@ def build_trl_rollout_func(
                             prev_ids = st["prompt_ids"] + st["comp_ids"]
                             st["messages"].append({"role": "tool", "content": tool_msg})
                             next_full_ids = _to_int_list(
-                                tokenizer.apply_chat_template(
-                                    prepare_messages_for_tokenizer(st["messages"], tokenizer),
+                                apply_chat_template_compat(
+                                    tokenizer,
+                                    st["messages"],
                                     tokenize=True,
                                     add_generation_prompt=True,
+                                    reasoning_effort=reasoning_effort,
                                 )
                             )
                             if (
@@ -627,7 +651,22 @@ def build_trl_rollout_func(
                             ):
                                 tool_toks = next_full_ids[len(prev_ids) :]
                             else:
-                                tool_seg = f"\n{tool_msg}\n"
+                                tpl = getattr(tokenizer, "chat_template", None)
+                                if (
+                                    isinstance(tpl, str)
+                                    and "<|im_start|>" in tpl
+                                    and "<tool_response>" in tpl
+                                ):
+                                    clean_tool = prepare_messages_for_tokenizer(
+                                        [{"role": "tool", "content": tool_msg}], tokenizer
+                                    )[0]["content"]
+                                    tool_seg = (
+                                        f"\n<|im_start|>user\n<tool_response>\n{clean_tool}\n"
+                                        "</tool_response>\n<|im_end|>\n<|im_start|>assistant\n"
+                                        "<think>\n"
+                                    )
+                                else:
+                                    tool_seg = f"\n{tool_msg}\n"
                                 tool_toks = _to_int_list(
                                     tokenizer.encode(tool_seg, add_special_tokens=False)
                                 )
@@ -722,24 +761,30 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         )
         model.gradient_checkpointing_enable()
     else:
-        try:
-            from unsloth import FastLanguageModel
+        loaded_with_unsloth = False
+        if config.use_unsloth:
+            try:
+                from unsloth import FastLanguageModel
 
-            model, tokenizer = FastLanguageModel.from_pretrained(
-                model_name=config.model_name,
-                max_seq_length=config.max_seq_length,
-                load_in_4bit=False,
-                fast_inference=False,
-            )
-            model = FastLanguageModel.get_peft_model(
-                model,
-                r=config.lora_r,
-                lora_alpha=config.lora_alpha,
-                target_modules=config.lora_target_modules,
-                use_gradient_checkpointing="unsloth",
-                random_state=config.seed,
-            )
-        except (ImportError, NotImplementedError, ValueError):
+                model, tokenizer = FastLanguageModel.from_pretrained(
+                    model_name=config.model_name,
+                    max_seq_length=config.max_seq_length,
+                    load_in_4bit=False,
+                    fast_inference=False,
+                )
+                model = FastLanguageModel.get_peft_model(
+                    model,
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    use_gradient_checkpointing="unsloth",
+                    random_state=config.seed,
+                )
+                loaded_with_unsloth = True
+            except (ImportError, NotImplementedError, ValueError):
+                loaded_with_unsloth = False
+
+        if not loaded_with_unsloth:
             from peft import LoraConfig, get_peft_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -757,8 +802,11 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             )
             model = get_peft_model(base_model, lora_cfg)
 
-    if getattr(tokenizer, "pad_token_id", None) is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    configure_tokenizer_for_training(
+        tokenizer,
+        padding_side="left",
+        max_seq_length=config.max_seq_length,
+    )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
     keep_cols = {"prompt", "seed", "scenario"}
@@ -801,9 +849,11 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
             max_turns=config.max_turns,
             max_new_tokens_per_turn=config.rollout_max_new_tokens,
             temperature=config.rollout_temperature,
+            top_p=config.rollout_top_p,
             rollout_batch_size=config.rollout_batch_size,
             domain_pack=config.domain_pack,
             tool_call_format=config.tool_call_format,
+            reasoning_effort=config.reasoning_effort,
             scenario_lookup=scenario_lookup,
         ),
         args=grpo_args,
@@ -835,6 +885,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
     parser.add_argument("--num-generations", type=int, default=16)
     parser.add_argument("--rollout-batch-size", type=int, default=16)
+    parser.add_argument("--rollout-temperature", type=float, default=1.0)
+    parser.add_argument("--rollout-top-p", type=float, default=0.95)
+    parser.add_argument("--rollout-max-new-tokens", type=int, default=2048)
+    parser.add_argument("--reasoning-effort", choices=["full", "low"], default="full")
+    parser.add_argument(
+        "--no-unsloth",
+        action="store_true",
+        help="Use native HuggingFace transformers + PEFT instead of Unsloth for LoRA.",
+    )
     parser.add_argument("--learning-rate", type=float, default=5e-6)
     parser.add_argument("--num-train-epochs", type=int, default=1)
     parser.add_argument("--optim", type=str, default=None)
@@ -884,6 +943,11 @@ def main(argv: list[str] | None = None) -> None:
         tool_call_format=args.tool_call_format,
         num_generations=args.num_generations,
         rollout_batch_size=args.rollout_batch_size,
+        rollout_temperature=args.rollout_temperature,
+        rollout_top_p=args.rollout_top_p,
+        rollout_max_new_tokens=args.rollout_max_new_tokens,
+        reasoning_effort=args.reasoning_effort,
+        use_unsloth=not args.no_unsloth,
         learning_rate=args.learning_rate,
         num_train_epochs=args.num_train_epochs,
         optim=args.optim,

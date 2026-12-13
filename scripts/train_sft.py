@@ -15,6 +15,7 @@ from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
 from mcp_rlvr.core.training_utils import (
     WallTimeGuard,
     build_transformers_wall_time_callback,
+    configure_tokenizer_for_training,
     ensure_assistant_generation_tags,
     prepare_messages_for_tokenizer,
 )
@@ -60,6 +61,7 @@ class SFTWarmupConfig(BaseModel):
     logging_steps: int = Field(default=10, ge=1, le=100)
     resume_from_checkpoint: str | None = None
     max_wall_time_hours: float | None = Field(default=None, gt=0.0, le=168.0)
+    use_unsloth: bool = True
     seed: int = 42
 
 
@@ -169,23 +171,29 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         )
         model.gradient_checkpointing_enable()
     else:
-        try:
-            from unsloth import FastLanguageModel
+        loaded_with_unsloth = False
+        if config.use_unsloth:
+            try:
+                from unsloth import FastLanguageModel
 
-            model, tokenizer = FastLanguageModel.from_pretrained(
-                model_name=config.model_name,
-                max_seq_length=config.max_seq_length,
-                load_in_4bit=False,
-            )
-            model = FastLanguageModel.get_peft_model(
-                model,
-                r=config.lora_r,
-                lora_alpha=config.lora_alpha,
-                target_modules=config.lora_target_modules,
-                use_gradient_checkpointing="unsloth",
-                random_state=config.seed,
-            )
-        except (ImportError, NotImplementedError, ValueError):
+                model, tokenizer = FastLanguageModel.from_pretrained(
+                    model_name=config.model_name,
+                    max_seq_length=config.max_seq_length,
+                    load_in_4bit=False,
+                )
+                model = FastLanguageModel.get_peft_model(
+                    model,
+                    r=config.lora_r,
+                    lora_alpha=config.lora_alpha,
+                    target_modules=config.lora_target_modules,
+                    use_gradient_checkpointing="unsloth",
+                    random_state=config.seed,
+                )
+                loaded_with_unsloth = True
+            except (ImportError, NotImplementedError, ValueError):
+                loaded_with_unsloth = False
+
+        if not loaded_with_unsloth:
             from peft import LoraConfig, get_peft_model
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -203,8 +211,11 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
             )
             model = get_peft_model(base_model, lora_cfg)
 
-    if getattr(tokenizer, "pad_token_id", None) is None:
-        tokenizer.pad_token = tokenizer.eos_token
+    configure_tokenizer_for_training(
+        tokenizer,
+        padding_side="right",
+        max_seq_length=config.max_seq_length,
+    )
     has_gen_tags = ensure_assistant_generation_tags(tokenizer)
     if not has_gen_tags:
         print(
@@ -317,6 +328,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Gracefully save a checkpoint and stop after N hours (e.g. 22.0 for Colab 24h limit).",
     )
+    parser.add_argument(
+        "--no-unsloth",
+        action="store_true",
+        help="Use native HuggingFace transformers + PEFT instead of Unsloth for LoRA.",
+    )
     return parser.parse_args(argv)
 
 
@@ -338,6 +354,7 @@ def main(argv: list[str] | None = None) -> None:
         logging_steps=args.logging_steps,
         resume_from_checkpoint=args.resume_from_checkpoint,
         max_wall_time_hours=args.max_wall_time_hours,
+        use_unsloth=not args.no_unsloth,
     )
     print(json.dumps(run_sft_warmup(cfg, dry_run=args.dry_run), indent=2))
 

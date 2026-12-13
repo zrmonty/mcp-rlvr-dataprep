@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 _GEN_TAG_RE = re.compile(r"\{%-?\s*generation\b")
 _TOOL_RESPONSE_WRAP_RE = re.compile(
@@ -177,3 +178,114 @@ def ensure_assistant_generation_tags(tokenizer: Any) -> bool:
         tokenizer.chat_template = patched
         return True
     return False
+
+
+def configure_tokenizer_for_training(
+    tokenizer: Any,
+    *,
+    padding_side: Literal["left", "right"],
+    max_seq_length: int = 8192,
+) -> dict[str, Any]:
+    """Configure Granite 4.2 tokenizer safely for SFT or batched GRPO/eval.
+
+    - Switches ``pad_token`` from ``<|im_end|>`` to ``<|fim_pad|>`` (100261) when both
+      ``pad_token_id == eos_token_id`` and ``<|fim_pad|>`` exists in vocab, preventing
+      ``SFTTrainer`` from masking ``<|im_end|>`` EOS tokens to ``-100``.
+    - Sets ``padding_side`` (``"right"`` for SFT, ``"left"`` for batched generation).
+    - Clamps unbounded ``1e30`` ``model_max_length`` sentinels to ``max(max_seq_length, 131072)``.
+    """
+    if getattr(tokenizer, "pad_token_id", None) is None and hasattr(tokenizer, "eos_token"):
+        tokenizer.pad_token = tokenizer.eos_token
+
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if pad_id is not None and eos_id is not None and pad_id == eos_id:
+        get_vocab = getattr(tokenizer, "get_vocab", None)
+        vocab = get_vocab() if callable(get_vocab) else {}
+        if isinstance(vocab, dict) and "<|fim_pad|>" in vocab:
+            tokenizer.pad_token = "<|fim_pad|>"
+            if getattr(tokenizer, "pad_token_id", None) == eos_id:
+                tokenizer.pad_token_id = int(vocab["<|fim_pad|>"])
+
+    tokenizer.padding_side = padding_side
+    mml = getattr(tokenizer, "model_max_length", None)
+    if isinstance(mml, (int, float)) and mml > 1_000_000:
+        tokenizer.model_max_length = max(int(max_seq_length), 131_072)
+
+    return {
+        "pad_token": getattr(tokenizer, "pad_token", None),
+        "pad_token_id": getattr(tokenizer, "pad_token_id", None),
+        "eos_token": getattr(tokenizer, "eos_token", None),
+        "eos_token_id": getattr(tokenizer, "eos_token_id", None),
+        "padding_side": getattr(tokenizer, "padding_side", None),
+        "model_max_length": getattr(tokenizer, "model_max_length", None),
+    }
+
+
+def apply_chat_template_compat(
+    tokenizer: Any,
+    messages: list[dict[str, str]],
+    *,
+    tokenize: bool = True,
+    add_generation_prompt: bool = True,
+    return_tensors: str | None = None,
+    reasoning_effort: Literal["full", "low"] = "full",
+) -> Any:
+    """Apply chat template with double-<tool_response> stripping and Granite 4.2 effort kwargs."""
+    prepared = prepare_messages_for_tokenizer(messages, tokenizer)
+    kwargs: dict[str, Any] = {
+        "tokenize": tokenize,
+        "add_generation_prompt": add_generation_prompt,
+    }
+    if return_tensors is not None:
+        kwargs["return_tensors"] = return_tensors
+
+    try:
+        params = inspect.signature(tokenizer.apply_chat_template).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "enable_thinking" in params or has_var_kw:
+            kwargs["enable_thinking"] = True
+        if "low_effort" in params or has_var_kw:
+            kwargs["low_effort"] = reasoning_effort == "low"
+    except (TypeError, ValueError):
+        pass
+
+    return tokenizer.apply_chat_template(prepared, **kwargs)
+
+
+def reconstruct_openai_compat_reply(message: dict[str, Any]) -> str:
+    """Reassemble Granite 4.2 vLLM/SGLang reasoning_content + tool_calls + content for env."""
+    content = str(message.get("content") or "").strip()
+    reasoning = str(message.get("reasoning_content") or "").strip()
+    tool_calls = message.get("tool_calls")
+
+    parts: list[str] = []
+    if content:
+        parts.append(content)
+    if isinstance(tool_calls, list) and tool_calls and "<tool_call>" not in content.lower():
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+            name = fn.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    args_obj: Any = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    args_obj = {}
+            elif isinstance(raw_args, dict):
+                args_obj = raw_args
+            else:
+                args_obj = {}
+            payload = json.dumps({"tool_name": name, "arguments": args_obj}, ensure_ascii=False)
+            parts.append(f"<tool_call>\n{payload}\n</tool_call>")
+
+    body = "\n".join(parts).strip()
+    if reasoning and "<think>" not in body.lower():
+        body = (
+            f"<think>\n{reasoning}\n</think>\n{body}" if body else f"<think>\n{reasoning}\n</think>"
+        )
+    return normalize_thinking_reply(body)
