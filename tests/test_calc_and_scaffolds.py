@@ -181,8 +181,6 @@ def test_dataset_sft_grpo_and_eval_scaffolds(tmp_path: Path) -> None:
         output_dir=tmp_path,
         train_count=20,
         eval_count=20,
-        base_seed=0,
-        eval_seed_offset=100_000,
     )
     assert summary["train"]["count"] == 20
     assert summary["eval"]["count"] == 20
@@ -191,10 +189,14 @@ def test_dataset_sft_grpo_and_eval_scaffolds(tmp_path: Path) -> None:
     eval_path = tmp_path / "eval_scenarios.jsonl"
     assert eval_path.exists()
     train_lines = train_path.read_text(encoding="utf-8").strip().splitlines()
+    eval_lines = eval_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(train_lines) == 20
+    assert len(eval_lines) == 20
 
     first = json.loads(train_lines[0])
-    assert first["seed"] == 0
+    eval_first = json.loads(eval_lines[0])
+    assert first["seed"] == 10_000
+    assert eval_first["seed"] == 1_000
     assert len(first["prompt"]) == 2
     assert first["messages"][0]["role"] == "system"
     assert first["messages"][-1]["role"] == "assistant"
@@ -218,7 +220,7 @@ def test_dataset_sft_grpo_and_eval_scaffolds(tmp_path: Path) -> None:
     ) == [0.0]
 
     # Evaluate generated eval split with oracle & always-escalate backends
-    eval_scenarios = [build_world(100_000 + i).scenario for i in range(20)]
+    eval_scenarios = [build_world(1_000 + i).scenario for i in range(20)]
     oracle_eval = evaluate_scenarios(eval_scenarios, backend="oracle")
     assert oracle_eval["mean_reward"] == 1.0
     assert oracle_eval["exact_1_0_rate"] == 1.0

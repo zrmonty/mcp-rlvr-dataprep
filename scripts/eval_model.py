@@ -303,6 +303,8 @@ def evaluate_scenarios(
                         "trap_tags": list(sc.expected_trap_tags),
                         "reward": reward,
                         "turns_used": int(traj["turns_used"]),
+                        "prompt": sc.prompt,
+                        "final_response": str(traj.get("final_response", "")),
                         "expected_status": oracle.expected_status.value,
                         "expected_finding_codes": sorted(gt_codes),
                         "predicted_status": pred_status,
@@ -337,18 +339,29 @@ def evaluate_scenarios(
         }
 
     n = max(1, len(scenarios))
+    avg_turns = round(mean(turns_list), 3)
+    macro_f1 = round(mean(f1_scores), 6)
+    dup_loop_rate = round(failure_mode_counts["duplicate_tool_loop"] / n, 6)
     return {
         "backend": backend,
         "count": len(scenarios),
         "mean_reward": round(mean(rewards), 6),
         "exact_1_0_rate": round(exact_ones / n, 6),
         "stage1_pass_rate": round(s1_passes / n, 6),
+        "stage1_schema_fail_pct": round((failure_mode_counts["schema_fail"] / n) * 100.0, 4),
         "stage2_grounding_rate": round(s2_grounding_passes / n, 6),
+        "stage2a_grounding_fail_pct": round((failure_mode_counts["grounding_fail"] / n) * 100.0, 4),
         "stage2_compliance_rate": round(s2_compliance_passes / n, 6),
+        "stage2b_compliance_fail_pct": round(
+            (failure_mode_counts["compliance_fail"] / n) * 100.0, 4
+        ),
         "status_accuracy": round(status_matches / n, 6),
+        "macro_f1": macro_f1,
+        "mean_f1": macro_f1,
         "turn_limit_exceeded_rate": round(turn_limit_exceeded_count / n, 6),
-        "mean_f1": round(mean(f1_scores), 6),
-        "mean_turns": round(mean(turns_list), 3),
+        "stage4_duplicate_loop_rate": dup_loop_rate,
+        "average_turns": avg_turns,
+        "mean_turns": avg_turns,
         "mean_duplicate_calls": round(mean(dup_counts), 4),
         "mean_report_tokens_est": round(mean(report_tokens), 1) if report_tokens else 0.0,
         "by_category_mean_reward": {
@@ -556,7 +569,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
-    parser.add_argument("--failure-dump-jsonl", type=Path, default=None)
+    parser.add_argument("--failure-dump-jsonl", type=Path, default=Path("eval_failures.jsonl"))
+    parser.add_argument("--no-failure-dump", action="store_true")
     parser.add_argument("--max-failure-dumps", type=int, default=50)
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--skip-gateway-matrix", action="store_true")
@@ -571,13 +585,14 @@ def main(argv: list[str] | None = None) -> None:
     else:
         scenarios = []
         for s in range(args.limit or 40):
-            b = build_world(100_000 + s, domain_pack=args.domain_pack)
+            b = build_world(1_000 + s, domain_pack=args.domain_pack)
             try:
                 _ = solve_world(b)
                 scenarios.append(b.scenario)
             finally:
                 b.close()
 
+    dump_path = None if args.no_failure_dump else args.failure_dump_jsonl
     eval_summary = evaluate_scenarios(
         scenarios,
         backend=args.backend,
@@ -587,7 +602,7 @@ def main(argv: list[str] | None = None) -> None:
         adapter_path=args.adapter_path,
         domain_pack=args.domain_pack,
         tool_call_format=args.tool_call_format,
-        failure_dump_jsonl=args.failure_dump_jsonl,
+        failure_dump_jsonl=dump_path,
         max_failure_dumps=args.max_failure_dumps,
     )
     if not args.skip_gateway_matrix:

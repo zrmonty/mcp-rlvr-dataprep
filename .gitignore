@@ -8,6 +8,7 @@ __pycache__/
 dist/
 build/
 data/*.jsonl
+eval_failures.jsonl
 outputs/
 .coverage
 htmlcov/

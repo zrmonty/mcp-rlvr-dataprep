@@ -25,6 +25,65 @@ from mcp_rlvr.domains.wealthtech.skinner import (
 )
 from mcp_rlvr.domains.wealthtech.world import build_world
 
+UNIT_TEST_SEED_RANGE: tuple[int, int] = (0, 999)
+ID_EVAL_SEED_RANGE: tuple[int, int] = (1_000, 2_999)
+OOD_EVAL_SEED_RANGE: tuple[int, int] = (3_000, 4_999)
+TRAIN_SEED_START: int = 10_000
+
+
+def _ranges_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return max(a[0], b[0]) <= min(a[1], b[1])
+
+
+def validate_seed_partitions(
+    *,
+    train_start: int,
+    train_count: int,
+    eval_start: int,
+    eval_count: int,
+    ood_start: int,
+    ood_count: int,
+) -> None:
+    """Enforce strictly disjoint seed partitions across unit tests, ID eval, OOD eval, and train."""
+    if train_count < 0 or eval_count < 0 or ood_count < 0:
+        raise ValueError("Split counts must be non-negative.")
+
+    active: list[tuple[str, tuple[int, int]]] = [("unit_tests", UNIT_TEST_SEED_RANGE)]
+
+    if train_count > 0:
+        if train_start < TRAIN_SEED_START:
+            raise ValueError(
+                f"train_start_seed ({train_start}) must be >= {TRAIN_SEED_START} "
+                "to avoid leaking unit test and evaluation partitions."
+            )
+        active.append(("train", (train_start, train_start + train_count - 1)))
+
+    if eval_count > 0:
+        eval_end = eval_start + eval_count - 1
+        if eval_start < ID_EVAL_SEED_RANGE[0] or eval_end > ID_EVAL_SEED_RANGE[1]:
+            raise ValueError(
+                f"ID eval seed range [{eval_start}, {eval_end}] must stay within "
+                f"{ID_EVAL_SEED_RANGE[0]}..{ID_EVAL_SEED_RANGE[1]}."
+            )
+        active.append(("eval", (eval_start, eval_end)))
+
+    if ood_count > 0:
+        ood_end = ood_start + ood_count - 1
+        if ood_start < OOD_EVAL_SEED_RANGE[0] or ood_end > OOD_EVAL_SEED_RANGE[1]:
+            raise ValueError(
+                f"OOD eval seed range [{ood_start}, {ood_end}] must stay within "
+                f"{OOD_EVAL_SEED_RANGE[0]}..{OOD_EVAL_SEED_RANGE[1]}."
+            )
+        active.append(("eval_ood", (ood_start, ood_end)))
+
+    for idx, (name_a, range_a) in enumerate(active):
+        for name_b, range_b in active[idx + 1 :]:
+            if _ranges_overlap(range_a, range_b):
+                raise ValueError(
+                    f"Overlapping seed partitions detected between {name_a}={range_a} "
+                    f"and {name_b}={range_b}."
+                )
+
 
 class DatasetRecord(BaseModel):
     """Single JSONL training or evaluation record supporting both SFT and GRPO."""
@@ -276,6 +335,7 @@ def _generate_split(
     return {
         "split": split,
         "count": count,
+        "seed_range": [start_seed, start_seed + count - 1] if count > 0 else None,
         "output_path": str(output_path),
         "status_counts": status_counts,
         "category_counts": category_counts,
@@ -288,8 +348,9 @@ def generate_dataset(
     train_count: int = 3000,
     eval_count: int = 300,
     ood_count: int = 0,
-    base_seed: int = 0,
-    eval_seed_offset: int = 100_000,
+    train_start_seed: int = TRAIN_SEED_START,
+    eval_start_seed: int = ID_EVAL_SEED_RANGE[0],
+    ood_start_seed: int = OOD_EVAL_SEED_RANGE[0],
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
     compound_traps: bool = False,
     skinner: TextSkinner | None = None,
@@ -298,7 +359,15 @@ def generate_dataset(
     llm_base_url: str = "",
     llm_model: str = "",
 ) -> dict[str, Any]:
-    """Generate stratified train, in-distribution eval, and optional OOD eval JSONL files."""
+    """Generate stratified, strictly disjoint train, ID eval, and optional OOD eval JSONL files."""
+    validate_seed_partitions(
+        train_start=train_start_seed,
+        train_count=train_count,
+        eval_start=eval_start_seed,
+        eval_count=eval_count,
+        ood_start=ood_start_seed,
+        ood_count=ood_count,
+    )
     active_skinner = _make_skinner(
         skinner_name,
         style_mode="train_diverse",
@@ -308,7 +377,7 @@ def generate_dataset(
     )
     train_summary = _generate_split(
         split="train",
-        start_seed=base_seed,
+        start_seed=train_start_seed,
         count=train_count,
         skinner=active_skinner,
         output_path=output_dir / "train_scenarios.jsonl",
@@ -323,7 +392,7 @@ def generate_dataset(
     )
     eval_summary = _generate_split(
         split="eval",
-        start_seed=base_seed + eval_seed_offset,
+        start_seed=eval_start_seed,
         count=eval_count,
         skinner=active_skinner,
         output_path=output_dir / "eval_scenarios.jsonl",
@@ -350,7 +419,7 @@ def generate_dataset(
         )
         result["eval_ood"] = _generate_split(
             split="eval_ood",
-            start_seed=base_seed + eval_seed_offset + 500_000,
+            start_seed=ood_start_seed,
             count=ood_count,
             skinner=ood_skinner,
             output_path=output_dir / "eval_ood_scenarios.jsonl",
@@ -372,8 +441,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--train-count", type=int, default=3000)
     parser.add_argument("--eval-count", type=int, default=300)
     parser.add_argument("--ood-count", type=int, default=0)
-    parser.add_argument("--base-seed", type=int, default=0)
-    parser.add_argument("--eval-seed-offset", type=int, default=100_000)
+    parser.add_argument("--train-start-seed", type=int, default=TRAIN_SEED_START)
+    parser.add_argument("--eval-start-seed", type=int, default=ID_EVAL_SEED_RANGE[0])
+    parser.add_argument("--ood-start-seed", type=int, default=OOD_EVAL_SEED_RANGE[0])
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--compound-traps", action="store_true")
     parser.add_argument(
@@ -393,8 +463,9 @@ def main(argv: list[str] | None = None) -> None:
         train_count=args.train_count,
         eval_count=args.eval_count,
         ood_count=args.ood_count,
-        base_seed=args.base_seed,
-        eval_seed_offset=args.eval_seed_offset,
+        train_start_seed=args.train_start_seed,
+        eval_start_seed=args.eval_start_seed,
+        ood_start_seed=args.ood_start_seed,
         domain_pack=args.domain_pack,
         compound_traps=args.compound_traps,
         skinner_name=args.skinner,
