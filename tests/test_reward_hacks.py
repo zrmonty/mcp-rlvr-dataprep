@@ -205,7 +205,7 @@ def test_empty_evidence_dodging_and_pii_leak_penalties() -> None:
         hh_id = bundle.scenario.household_id
         real_as_of = oracle.reference_report.as_of_date
         prov_out = ToolResult(
-            tool_name="get_fap_planning_snapshot",
+            tool_name="get_planning_snapshot",
             arguments={"household_id": hh_id},
             output={
                 "household_id": hh_id,

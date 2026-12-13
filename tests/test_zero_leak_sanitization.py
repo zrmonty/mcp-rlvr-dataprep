@@ -35,6 +35,7 @@ def _build_forbidden_rules() -> list[tuple[str, re.Pattern[str]]]:
             "".join(["test", "_", "pilot"]),
             "".join(["compli", "ance_rev", "iewers"]),
             "".join(["fin", "ancial", r"\s+", "advi", "sory", r"\s+", "plan"]),
+            "".join(["get_", "fap", "_planning_snapshot"]),
             option_label,
         ]
     )

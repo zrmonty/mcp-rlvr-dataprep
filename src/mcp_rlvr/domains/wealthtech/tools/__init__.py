@@ -8,9 +8,9 @@ from .common import OrionPeriod, OrionSection, ProvenanceModel, SourceSystem
 from .composite import (
     ClientReviewPacketInput,
     ClientReviewPacketOutput,
-    FapPlanningSnapshotInput,
-    FapPlanningSnapshotOutput,
-    run_get_fap_planning_snapshot,
+    PlanningSnapshotInput,
+    PlanningSnapshotOutput,
+    run_get_planning_snapshot,
     run_prepare_client_review_packet,
 )
 from .msgraph import (
@@ -100,15 +100,15 @@ TOOL_CATALOG: dict[str, dict[str, Any]] = {
         "input_schema": ClientReviewPacketInput.model_json_schema(),
         "handler": run_prepare_client_review_packet,
     },
-    "get_fap_planning_snapshot": {
+    "get_planning_snapshot": {
         "description": (
-            "Read-only Financial Action Plan (FAP) snapshot combining Salesforce, "
+            "Read-only composite planning snapshot combining Salesforce, "
             "Orion, and Zocks for one household."
         ),
         "target_system": "composite",
         "target_systems": ("salesforce", "orion", "zocks"),
-        "input_schema": FapPlanningSnapshotInput.model_json_schema(),
-        "handler": run_get_fap_planning_snapshot,
+        "input_schema": PlanningSnapshotInput.model_json_schema(),
+        "handler": run_get_planning_snapshot,
     },
     "create_salesforce_task": {
         "description": (
@@ -147,8 +147,6 @@ __all__ = [
     "ClientReviewPacketOutput",
     "CreateSalesforceTaskInput",
     "CreateSalesforceTaskOutput",
-    "FapPlanningSnapshotInput",
-    "FapPlanningSnapshotOutput",
     "FeeBillingInput",
     "FeeBillingOutput",
     "HouseholdBriefInput",
@@ -159,6 +157,8 @@ __all__ = [
     "MeetingItem",
     "OrionPeriod",
     "OrionSection",
+    "PlanningSnapshotInput",
+    "PlanningSnapshotOutput",
     "PortfolioSummaryInput",
     "PortfolioSummaryOutput",
     "ProvenanceModel",
@@ -175,10 +175,10 @@ __all__ = [
     "ZocksMeetingPrepOutput",
     "get_tool_catalog",
     "run_get_beneficiary_estate_audit",
-    "run_get_fap_planning_snapshot",
     "run_get_fee_billing_reconciliation",
     "run_get_household_brief",
     "run_get_ips_compliance_check",
+    "run_get_planning_snapshot",
     "run_get_portfolio_summary",
     "run_get_reg_bi_adv_compliance",
     "run_get_tax_loss_harvest_audit",

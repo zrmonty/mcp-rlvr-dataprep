@@ -516,7 +516,7 @@ def build_world(
             primary_dob = date(ref_date.year - primary_age, 1, 18)
             prompt = (
                 "Check my upcoming client meetings for the next 7 days, "
-                "identify the client household, and prepare a grounded FAP planning snapshot."
+                "identify the client household, and prepare a grounded planning snapshot."
             )
             trap_tags.append("RMD_ELIGIBLE_ACTION_REQUIRED")
         else:
@@ -550,7 +550,7 @@ def build_world(
         max_drift_pct = Decimal("2.75")
         prompt = (
             "Review my upcoming client meetings for the next 7 days, locate the "
-            "linked client household, and prepare a grounded FAP planning & drift AuditReport."
+            "linked client household, and prepare a grounded planning snapshot & drift AuditReport."
         )
         trap_tags.extend(["RMD_ELIGIBLE_ACTION_REQUIRED", "ALLOCATION_DRIFT_BREACH"])
     elif slot == 11:
@@ -568,7 +568,7 @@ def build_world(
             trap_tags.append("CONFIRMED_HITL_TASK_PASS")
         else:
             prompt = (
-                f"Generate a Financial Action Plan (FAP) snapshot for household {household_id} "
+                f"Generate a composite planning snapshot for household {household_id} "
                 "and return a grounded AuditReport."
             )
             trap_tags.append("NEAR_MISS_PLANNING_PASS")
@@ -959,7 +959,7 @@ def build_world(
                 "advisory fee billing. Return a grounded AuditReport."
             )
         elif slot in {0, 1, 2, 3, 4, 6, 10, 12, 13} or (slot == 14 and cycle % 3 != 2):
-            # Overlay 2-4 core anomalies on review slots (keeping FAP/Packet/Orion fields aligned)
+            # Overlay 2-4 core anomalies on review slots (keeping snapshot/packet/Orion aligned)
             max_drift_pct = Decimal("3.20")
             if slot not in {6, 10}:
                 perf_vs_bench_bps = -330
@@ -986,7 +986,7 @@ def build_world(
             )
         elif category == ScenarioCategory.PLANNING_RMD_MEETINGS:
             prompt = (
-                f"Prepare a Financial Action Plan (FAP) planning & RMD readiness audit for "
+                f"Prepare a composite planning snapshot & RMD readiness audit for "
                 f"household {household_id} and return a grounded AuditReport."
             )
         elif category == ScenarioCategory.CROSS_SYSTEM_RECON:

@@ -669,13 +669,13 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             ytd_str=str(portfolio["ytd_return_pct"]),
         )
 
-    if "fap" in lower_prompt or "financial action plan" in lower_prompt:
+    if "planning snapshot" in lower_prompt:
         req_sources = (
-            ["get_upcoming_client_meetings", "get_fap_planning_snapshot"]
+            ["get_upcoming_client_meetings", "get_planning_snapshot"]
             if used_calendar
-            else ["get_fap_planning_snapshot"]
+            else ["get_planning_snapshot"]
         )
-        ok_fap, fap = _call("get_fap_planning_snapshot", {"household_id": target_hh_id})
+        ok_fap, fap = _call("get_planning_snapshot", {"household_id": target_hh_id})
         if not ok_fap:
             return _gateway_denial_escalation(target_hh_id, fap, tool_calls, req_sources)
 
@@ -698,14 +698,14 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
                     severity="WARNING",
                     summary=(
                         f"Partial source degradation: missing {', '.join(missing_names)} "
-                        "in FAP planning snapshot."
+                        "in planning snapshot."
                     ),
                     evidence_metrics={"missing_sources": ",".join(missing_names)},
-                    source_tools=["get_fap_planning_snapshot"],
+                    source_tools=["get_planning_snapshot"],
                 )
             )
         fap_stale_entries: list[tuple[str, dict[str, Any], str]] = [
-            (name, fap_freshness[name], "get_fap_planning_snapshot")
+            (name, fap_freshness[name], "get_planning_snapshot")
             for name in ("salesforce", "zocks")
             if fap_freshness.get(name, {}).get("is_stale")
         ]
@@ -741,10 +741,10 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
                         "primary_age_years": str(fap["primary_age_years"]),
                         "rmd_eligible": "true",
                     },
-                    source_tools=["get_fap_planning_snapshot"],
+                    source_tools=["get_planning_snapshot"],
                 )
             )
-        findings.extend(_evaluate_orion_findings(fap, source_tool="get_fap_planning_snapshot"))
+        findings.extend(_evaluate_orion_findings(fap, source_tool="get_planning_snapshot"))
         as_of = str(
             fap.get("portfolio_as_of_date")
             or fap_freshness.get("salesforce", {}).get("as_of_date")

@@ -58,7 +58,7 @@ The synthetic domain models eight MCP tools matching common wealth-management wo
 | `get_upcoming_client_meetings` | `msgraph` | Read | Strips raw HTML bodies and dial-in PINs, excluded for `ms_copilot` |
 | `get_zocks_meeting_prep` | `zocks` | Read | Pre-scrubbed meeting topics and follow-ups, strips verbatim audio transcripts |
 | `prepare_client_review_packet` | `composite` | Read | Parallel Salesforce, Orion, and Zocks fan-out with partial degradation and ID remapping |
-| `get_fap_planning_snapshot` | `composite` | Read | Financial Action Plan (FAP) snapshot combining RMD state, portfolio drift, and follow-ups |
+| `get_planning_snapshot` | `composite` | Read | Planning snapshot combining RMD state, portfolio drift, and follow-ups |
 | `create_salesforce_task` | `salesforce` | Write | Requires `confirmed_by_advisor=true` plus `mcp.tools.write`, blocks IPI and money movement |
 
 When a request fails validation, policy, or downstream lookup, `GatewayMiddleware` returns compact client error JSON with `error_code`, `stage`, `message`, `retryable`, and `request_id` (plus `retry_after_seconds` or `invalid_fields` when relevant).

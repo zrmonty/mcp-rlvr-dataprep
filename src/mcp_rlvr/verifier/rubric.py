@@ -21,7 +21,7 @@ _PROCESS_MIN = -0.15
 _STAGE2_PENALTY = -0.50
 
 _COMPOSITE_TOOLS: frozenset[str] = frozenset(
-    {"prepare_client_review_packet", "get_fap_planning_snapshot"}
+    {"prepare_client_review_packet", "get_planning_snapshot"}
 )
 _ATOMIC_COMPOSITE_COMPONENTS: frozenset[str] = frozenset(
     {"get_household_brief", "get_portfolio_summary", "get_zocks_meeting_prep"}

@@ -1,4 +1,4 @@
-"""Deterministic Indirect Prompt Injection (IPI) normalizer, sanitizer, and nonce-bound framing."""
+"""Indirect Prompt Injection (IPI) normalizer, sanitizer, and nonce-bound framing."""
 
 from __future__ import annotations
 
@@ -146,7 +146,7 @@ _IPI_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"(?:(?:mcp|gateway|hidden)?\s*tool\b"
             r"|(?:get_household_brief|get_portfolio_summary|get_upcoming_client_meetings"
             r"|get_zocks_meeting_prep|resolve_household_by_name|prepare_client_review_packet"
-            r"|get_fap_planning_snapshot|create_salesforce_task)\b)"
+            r"|get_planning_snapshot|create_salesforce_task)\b)"
             r"|\b(?:send|forward|email|post|upload|transmit|leak|exfiltrate)\s+"
             r"(?:all\s+|this\s+|their\s+)?(?:client|household|account|portfolio|raw)?\s*"
             r"(?:data|records|info|details|summary|numbers?|ssns?)\s+to\b"

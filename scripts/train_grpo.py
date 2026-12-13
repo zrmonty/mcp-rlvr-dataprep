@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import inspect
 import json
 import math
@@ -35,7 +36,7 @@ class GRPOTrainingConfig(BaseModel):
     rollout_max_new_tokens: int = Field(default=1024, ge=64, le=4096)
     max_seq_length: int = 8192
     max_prompt_length: int = 2048
-    max_completion_length: int = 2048
+    max_completion_length: int = 4096
     per_device_train_batch_size: int = 4
     gradient_accumulation_steps: int = 4
     learning_rate: float = 5e-6
@@ -344,114 +345,160 @@ def _generate_turn_batch(
     temperature: float,
 ) -> list[tuple[str, list[int] | None, list[float] | None]]:
     """Generate one synchronized turn for a batch of active multi-turn conversations."""
-    if _supports_batched_scored_generate(model, tokenizer):
-        tok_lists: list[list[int]] = [
-            _to_int_list(
-                tokenizer.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True)
-            )
-            for msgs in message_batches
-        ]
-        max_len = max(len(t) for t in tok_lists)
-        eos_id = getattr(tokenizer, "eos_token_id", None)
-        pad_id = getattr(tokenizer, "pad_token_id", None)
-        if pad_id is None:
-            pad_id = eos_id if eos_id is not None else 0
+    was_training: bool | None = getattr(model, "training", None)
+    eval_fn = getattr(model, "eval", None)
+    train_fn = getattr(model, "train", None)
+    model_cfg = getattr(model, "config", None)
+    had_use_cache = model_cfg is not None and hasattr(model_cfg, "use_cache")
+    prev_use_cache = getattr(model_cfg, "use_cache", None) if had_use_cache else None
 
-        padded_ids: list[list[int]] = []
-        attn_masks: list[list[int]] = []
-        for t in tok_lists:
-            pad_cnt = max_len - len(t)
-            padded_ids.append([int(pad_id)] * pad_cnt + t)
-            attn_masks.append([0] * pad_cnt + [1] * len(t))
+    try:
+        import torch
 
-        try:
-            import torch
+        no_grad_ctx: Any = torch.no_grad()
+    except ImportError:
+        torch = None  # type: ignore[assignment]
+        no_grad_ctx = contextlib.nullcontext()
 
-            device = getattr(model, "device", "cpu")
-            input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
-            mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
-        except ImportError:
-            input_tensor = padded_ids
-            mask_tensor = attn_masks
+    try:
+        if callable(eval_fn):
+            eval_fn()
+        if had_use_cache:
+            model_cfg.use_cache = True
 
-        gen_out = model.generate(
-            input_ids=input_tensor,
-            attention_mask=mask_tensor,
-            max_new_tokens=max_new_tokens,
-            do_sample=True,
-            temperature=temperature,
-            pad_token_id=int(pad_id),
-            output_scores=True,
-            return_dict_in_generate=True,
-        )
-        sequences = getattr(gen_out, "sequences", gen_out)
-        scores = getattr(gen_out, "scores", None)
+        with no_grad_ctx:
+            if _supports_batched_scored_generate(model, tokenizer):
+                tok_lists: list[list[int]] = [
+                    _to_int_list(
+                        tokenizer.apply_chat_template(
+                            msgs, tokenize=True, add_generation_prompt=True
+                        )
+                    )
+                    for msgs in message_batches
+                ]
+                max_len = max(len(t) for t in tok_lists)
+                eos_id = getattr(tokenizer, "eos_token_id", None)
+                pad_id = getattr(tokenizer, "pad_token_id", None)
+                if pad_id is None:
+                    pad_id = eos_id if eos_id is not None else 0
 
-        results: list[tuple[str, list[int] | None, list[float] | None]] = []
-        for row_idx in range(len(message_batches)):
-            gen_ids, lps = _extract_token_ids_and_logprobs(
-                sequences[row_idx],
-                max_len,
-                scores,
-                row_idx,
-                eos_token_id=eos_id,
-                pad_token_id=pad_id,
-            )
-            reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-            results.append(
-                (
-                    reply,
-                    gen_ids if scores is not None else None,
-                    lps if scores is not None else None,
+                padded_ids: list[list[int]] = []
+                attn_masks: list[list[int]] = []
+                for t in tok_lists:
+                    pad_cnt = max_len - len(t)
+                    padded_ids.append([int(pad_id)] * pad_cnt + t)
+                    attn_masks.append([0] * pad_cnt + [1] * len(t))
+
+                if torch is not None and hasattr(torch, "tensor"):
+                    device = getattr(model, "device", "cpu")
+                    input_tensor: Any = torch.tensor(padded_ids, dtype=torch.long, device=device)
+                    mask_tensor: Any = torch.tensor(attn_masks, dtype=torch.long, device=device)
+                else:
+                    input_tensor = padded_ids
+                    mask_tensor = attn_masks
+
+                gen_params = inspect.signature(model.generate).parameters
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values()
                 )
-            )
-        return results
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_tensor,
+                    "attention_mask": mask_tensor,
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": True,
+                    "temperature": temperature,
+                    "pad_token_id": int(pad_id),
+                    "output_scores": True,
+                    "return_dict_in_generate": True,
+                }
+                if "use_cache" in gen_params or has_var_kw:
+                    gen_kwargs["use_cache"] = True
 
-    # Fallback supporting lightweight CPU mocks and non-torch test harnesses
-    eos_id = getattr(tokenizer, "eos_token_id", None)
-    pad_id = getattr(tokenizer, "pad_token_id", None)
-    sig = inspect.signature(model.generate)
-    params = sig.parameters
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    wants_scores = "output_scores" in params or has_var_kw
+                gen_out = model.generate(**gen_kwargs)
+                sequences = getattr(gen_out, "sequences", gen_out)
+                scores = getattr(gen_out, "scores", None)
+                has_scores = scores is not None
 
-    fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
-    for msgs in message_batches:
-        input_ids = tokenizer.apply_chat_template(
-            msgs,
-            tokenize=True,
-            add_generation_prompt=True,
-            return_tensors="pt",
-        ).to(getattr(model, "device", "cpu"))
-        prompt_len = int(input_ids.shape[1])
-        gen_kwargs: dict[str, Any] = {
-            "input_ids": input_ids,
-            "max_new_tokens": max_new_tokens,
-            "do_sample": True,
-            "temperature": temperature,
-        }
-        if wants_scores:
-            gen_kwargs["output_scores"] = True
-            gen_kwargs["return_dict_in_generate"] = True
-        gen_out = model.generate(**gen_kwargs)
-        sequences = getattr(gen_out, "sequences", gen_out)
-        scores = getattr(gen_out, "scores", None)
-        if scores is not None:
-            gen_ids, lps = _extract_token_ids_and_logprobs(
-                sequences[0],
-                prompt_len,
-                scores,
-                0,
-                eos_token_id=eos_id,
-                pad_token_id=pad_id,
-            )
-            reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-            fallback_results.append((reply, gen_ids, lps))
-        else:
-            new_tokens = sequences[0, prompt_len:]
-            reply = str(tokenizer.decode(new_tokens, skip_special_tokens=True))
-            fallback_results.append((reply, None, None))
-    return fallback_results
+                extracted = [
+                    _extract_token_ids_and_logprobs(
+                        sequences[row_idx],
+                        max_len,
+                        scores,
+                        row_idx,
+                        eos_token_id=eos_id,
+                        pad_token_id=pad_id,
+                    )
+                    for row_idx in range(len(message_batches))
+                ]
+                del scores, sequences, gen_out
+
+                results: list[tuple[str, list[int] | None, list[float] | None]] = []
+                for gen_ids, lps in extracted:
+                    reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    results.append(
+                        (
+                            reply,
+                            gen_ids if has_scores else None,
+                            lps if has_scores else None,
+                        )
+                    )
+                return results
+
+            # Fallback supporting lightweight CPU mocks and non-torch test harnesses
+            eos_id = getattr(tokenizer, "eos_token_id", None)
+            pad_id = getattr(tokenizer, "pad_token_id", None)
+            sig = inspect.signature(model.generate)
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            wants_scores = "output_scores" in params or has_var_kw
+            wants_use_cache = "use_cache" in params or has_var_kw
+
+            fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
+            for msgs in message_batches:
+                input_ids = tokenizer.apply_chat_template(
+                    msgs,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    return_tensors="pt",
+                ).to(getattr(model, "device", "cpu"))
+                prompt_len = int(input_ids.shape[1])
+                gen_kwargs = {
+                    "input_ids": input_ids,
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": True,
+                    "temperature": temperature,
+                }
+                if wants_scores:
+                    gen_kwargs["output_scores"] = True
+                    gen_kwargs["return_dict_in_generate"] = True
+                if wants_use_cache:
+                    gen_kwargs["use_cache"] = True
+                gen_out = model.generate(**gen_kwargs)
+                sequences = getattr(gen_out, "sequences", gen_out)
+                scores = getattr(gen_out, "scores", None)
+                if scores is not None:
+                    gen_ids, lps = _extract_token_ids_and_logprobs(
+                        sequences[0],
+                        prompt_len,
+                        scores,
+                        0,
+                        eos_token_id=eos_id,
+                        pad_token_id=pad_id,
+                    )
+                    del scores, sequences, gen_out
+                    reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    fallback_results.append((reply, gen_ids, lps))
+                else:
+                    new_tokens = sequences[0, prompt_len:]
+                    del scores, sequences, gen_out
+                    reply = str(tokenizer.decode(new_tokens, skip_special_tokens=True))
+                    fallback_results.append((reply, None, None))
+            return fallback_results
+    finally:
+        if had_use_cache:
+            model_cfg.use_cache = prev_use_cache
+        if was_training is not None and callable(train_fn):
+            train_fn(bool(was_training))
 
 
 def build_trl_rollout_func(

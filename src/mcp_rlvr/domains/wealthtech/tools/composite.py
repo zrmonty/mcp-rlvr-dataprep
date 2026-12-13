@@ -1,4 +1,4 @@
-"""Composite Client Review Packet & FAP Planning Snapshot tools."""
+"""Composite Client Review Packet & Planning Snapshot tools."""
 
 from __future__ import annotations
 
@@ -66,15 +66,15 @@ class ClientReviewPacketOutput(BaseModel):
     redactions_applied: bool = False
 
 
-class FapPlanningSnapshotInput(BaseModel):
-    """Input for composite Financial Action Plan (FAP) snapshot."""
+class PlanningSnapshotInput(BaseModel):
+    """Input for composite planning snapshot."""
 
     model_config = ConfigDict(extra="forbid")
     household_id: str = Field(..., min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
-class FapPlanningSnapshotOutput(BaseModel):
-    """Composite Financial Action Plan (FAP) snapshot across Salesforce, Orion, and Zocks."""
+class PlanningSnapshotOutput(BaseModel):
+    """Composite planning snapshot across Salesforce, Orion, and Zocks."""
 
     model_config = ConfigDict(extra="ignore")
     household_id: str
@@ -280,21 +280,21 @@ async def run_prepare_client_review_packet(
     ).model_dump(mode="json", exclude_none=True)
 
 
-async def run_get_fap_planning_snapshot(
+async def run_get_planning_snapshot(
     args: dict[str, Any],
     creds: dict[SourceSystem, DownstreamCredential],
     *,
     redact_pii: bool = True,
 ) -> dict[str, Any]:
-    """Assemble composite Financial Action Plan (FAP) snapshot across systems."""
-    parsed = FapPlanningSnapshotInput.model_validate(args)
+    """Assemble composite planning snapshot across systems."""
+    parsed = PlanningSnapshotInput.model_validate(args)
     brief, portfolio, zocks, included, missing = await _gather_household_bundle(
         parsed.household_id, "YTD", creds, redact_pii=redact_pii
     )
     freshness, any_stale = _build_freshness(brief, portfolio, zocks)
     sf_actions = list(brief.get("open_action_items", []))
     zocks_followups = list((zocks or {}).get("open_follow_ups", []))
-    return FapPlanningSnapshotOutput(
+    return PlanningSnapshotOutput(
         household_id=parsed.household_id,
         household_name=brief["household_name"],
         advisor_team=brief["advisor_team"],

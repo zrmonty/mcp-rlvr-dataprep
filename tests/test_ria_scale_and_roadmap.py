@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import json
 import math
+import sys
+import weakref
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.gateway_sim import GatewayMiddleware
@@ -21,6 +27,7 @@ from scripts.generate_dataset import generate_dataset
 from scripts.train_grpo import (
     GRPOTrainingConfig,
     _extract_token_ids_and_logprobs,
+    _generate_turn_batch,
     build_trl_rollout_func,
     run_training,
 )
@@ -436,3 +443,114 @@ def test_full_ft_config_and_eval_failure_diagnostics(tmp_path: Path) -> None:
     dumped = [json.loads(line) for line in dump_path.read_text(encoding="utf-8").splitlines()]
     assert 1 <= len(dumped) <= 10
     assert all(row["reward"] < 1.0 for row in dumped)
+
+
+def test_generate_turn_batch_no_grad_eval_cache_and_scores_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _generate_turn_batch toggles no_grad/eval/use_cache, frees scores, and restores."""
+    assert GRPOTrainingConfig().max_completion_length == 4096
+
+    state = {"no_grad_active": False, "no_grad_entries": 0}
+
+    @contextlib.contextmanager
+    def _fake_no_grad() -> Any:
+        state["no_grad_entries"] += 1
+        state["no_grad_active"] = True
+        try:
+            yield
+        finally:
+            state["no_grad_active"] = False
+
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(no_grad=_fake_no_grad))
+
+    class _ScoresContainer(list[Any]):
+        """Weakref-able scores sequence to verify immediate deallocation after extraction."""
+
+    scores_refs: list[weakref.ref[Any]] = []
+    observed: dict[str, Any] = {}
+
+    class _StatefulMockModel:
+        device = "cpu"
+
+        def __init__(self, *, should_fail: bool = False) -> None:
+            self.training = True
+            self.config = SimpleNamespace(use_cache=False)
+            self._should_fail = should_fail
+
+        def eval(self) -> None:
+            self.training = False
+
+        def train(self, mode: bool = True) -> None:
+            self.training = bool(mode)
+
+        def generate(
+            self,
+            *,
+            input_ids: Any,
+            attention_mask: Any = None,
+            max_new_tokens: int = 128,
+            do_sample: bool = True,
+            temperature: float = 0.7,
+            pad_token_id: int = 0,
+            output_scores: bool = False,
+            return_dict_in_generate: bool = False,
+            use_cache: bool | None = None,
+        ) -> Any:
+            del attention_mask, max_new_tokens, do_sample, temperature, pad_token_id
+            del output_scores, return_dict_in_generate
+            observed["no_grad_active"] = state["no_grad_active"]
+            observed["training_in_generate"] = self.training
+            observed["config_use_cache_in_generate"] = self.config.use_cache
+            observed["use_cache_kwarg"] = use_cache
+            if self._should_fail:
+                raise RuntimeError("simulated generate failure")
+            rows = list(input_ids)
+            sequences = [[*r, 401, 2] for r in rows]
+            scores_obj = _ScoresContainer([[[0.0] * 405], [[0.0] * 405]])
+            scores_obj[0][0][401] = 2.0
+            scores_obj[1][0][2] = 3.0
+            scores_refs.append(weakref.ref(scores_obj))
+            return SimpleNamespace(sequences=sequences, scores=scores_obj)
+
+    tok = _BatchedDummyTokenizer(texts_to_ids={"ok-reply": [401]})
+    model = _StatefulMockModel(should_fail=False)
+    results = _generate_turn_batch(
+        model,
+        tok,
+        [[{"role": "user", "content": "check HH-00001"}]],
+        max_new_tokens=32,
+        temperature=0.7,
+    )
+    gc.collect()
+
+    assert len(results) == 1
+    assert results[0][0] == "ok-reply"
+    assert results[0][1] == [401, 2]
+    assert results[0][2] is not None and all(lp < 0.0 for lp in results[0][2])
+    assert observed == {
+        "no_grad_active": True,
+        "training_in_generate": False,
+        "config_use_cache_in_generate": True,
+        "use_cache_kwarg": True,
+    }
+    assert state["no_grad_active"] is False
+    assert state["no_grad_entries"] == 1
+    assert model.training is True
+    assert model.config.use_cache is False
+    assert scores_refs and scores_refs[0]() is None
+
+    # Exception path must still restore training mode, use_cache, and exit no_grad
+    failing_model = _StatefulMockModel(should_fail=True)
+    with pytest.raises(RuntimeError, match="simulated generate failure"):
+        _generate_turn_batch(
+            failing_model,
+            tok,
+            [[{"role": "user", "content": "check HH-00001"}]],
+            max_new_tokens=32,
+            temperature=0.7,
+        )
+    assert state["no_grad_active"] is False
+    assert state["no_grad_entries"] == 2
+    assert failing_model.training is True
+    assert failing_model.config.use_cache is False

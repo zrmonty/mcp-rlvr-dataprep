@@ -13,7 +13,7 @@ Build a vendor-agnostic, open-source framework for training and evaluating Small
   - **Orion** (`get_portfolio_summary`)
   - **Microsoft Graph** (`get_upcoming_client_meetings`)
   - **Zocks** (`get_zocks_meeting_prep`)
-  - **Composite Packets** (`prepare_client_review_packet`, `get_fap_planning_snapshot`)
+  - **Composite Packets** (`prepare_client_review_packet`, `get_planning_snapshot`)
 
 ## 2. Repository Structure
 
@@ -88,7 +88,7 @@ Each episode initializes an isolated `sqlite3.connect(":memory:")` database from
 4. `get_upcoming_client_meetings`: Read-only upcoming advisor calendar meetings from Microsoft Graph (strips raw invite HTML & dial-in PINs).
 5. `get_zocks_meeting_prep`: Read-only pre-scrubbed meeting topics and follow-ups from Zocks (strips verbatim audio transcripts).
 6. `prepare_client_review_packet`: Read-only composite Client Review Packet unifying Salesforce (fail-closed anchor), Orion, and Zocks with graceful degradation and `orion_household_id` remapping.
-7. `get_fap_planning_snapshot`: Read-only Financial Action Plan (FAP) snapshot across Salesforce, Orion, and Zocks.
+7. `get_planning_snapshot`: Read-only composite planning snapshot across Salesforce, Orion, and Zocks.
 8. `create_salesforce_task`: Create-only HITL Salesforce follow-up Task (`confirmed_by_advisor=true`; blocks IPI, money-movement instructions, raw SSNs/secrets, and out-of-window due dates).
 
 Source staleness thresholds (`_STALE_DAYS`): `orion: 3`, `salesforce: 7`, `msgraph: 1`, `zocks: 90` calendar days.
