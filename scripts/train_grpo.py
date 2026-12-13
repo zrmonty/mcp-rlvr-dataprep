@@ -761,6 +761,10 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         tokenizer.pad_token = tokenizer.eos_token
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    keep_cols = {"prompt", "seed", "scenario"}
+    extra_cols = [c for c in dataset.column_names if c not in keep_cols]
+    if extra_cols:
+        dataset = dataset.remove_columns(extra_cols)
     scenario_lookup = (
         load_scenario_lookup(config.train_jsonl) if config.train_jsonl.exists() else None
     )

@@ -152,17 +152,24 @@ def ensure_assistant_generation_tags(tokenizer: Any) -> bool:
     if _GEN_TAG_RE.search(tpl) is not None:
         return True
 
-    patched = _BLOCK_ASST_RE.sub(r"\1{% generation %}\2{% endgeneration %}", tpl)
-    inline_repl = (
-        r"{{- '<|im_start|>assistant\n' }}{% generation %}"
-        r"{{- \2 ~ '<|im_end|>\n' }}{% endgeneration %}"
+    patched = _BLOCK_ASST_RE.sub(
+        lambda m: f"{m.group(1)}{{% generation %}}{m.group(2)}{{% endgeneration %}}",
+        tpl,
     )
-    empty_repl = (
-        r"{{- '<|im_start|>assistant\n' }}{% generation %}"
-        r"{{- '<|im_end|>\n' }}{% endgeneration %}"
+    patched = _INLINE_ASST_RE.sub(
+        lambda m: (
+            "{{- '<|im_start|>assistant\\n' }}{% generation %}"
+            f"{{{{- {m.group(2)} ~ '<|im_end|>\\n' }}}}{{% endgeneration %}}"
+        ),
+        patched,
     )
-    patched = _INLINE_ASST_RE.sub(inline_repl, patched)
-    patched = _EMPTY_ASST_RE.sub(empty_repl, patched)
+    patched = _EMPTY_ASST_RE.sub(
+        lambda _m: (
+            "{{- '<|im_start|>assistant\\n' }}{% generation %}"
+            "{{- '<|im_end|>\\n' }}{% endgeneration %}"
+        ),
+        patched,
+    )
 
     gen_opens = len(re.findall(r"\{%-?\s*generation\b", patched))
     gen_closes = len(re.findall(r"\{%-?\s*endgeneration\b", patched))

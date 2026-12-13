@@ -218,6 +218,9 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    extra_cols = [c for c in dataset.column_names if c != "messages"]
+    if extra_cols:
+        dataset = dataset.remove_columns(extra_cols)
     tpl = getattr(tokenizer, "chat_template", None)
     if isinstance(tpl, str) and "<tool_response>" in tpl:
         dataset = dataset.map(

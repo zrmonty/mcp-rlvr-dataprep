@@ -178,6 +178,11 @@ def test_ensure_assistant_generation_tags_patches_granite42_template() -> None:
     closes = re.findall(r"\{%-?\s*endgeneration\b", tok.chat_template)
     assert len(opens) == 4
     assert len(closes) == 4
+    assert len(tok.chat_template.splitlines()) == len(_GRANITE42_TEMPLATE_EXCERPT.splitlines())
+    assert "'<|im_start|>assistant\\n'" in tok.chat_template
+    assert "'<|im_start|>assistant\n'" not in tok.chat_template
+    assert "'<|im_end|>\\n'" in tok.chat_template
+    assert "'<|im_end|>\n'" not in tok.chat_template
     # Must NOT wrap add_generation_prompt or user/tool blocks
     assert "{% generation %}\n    {{- '<|im_start|>assistant\\n<think>" not in tok.chat_template
     assert "user\\n' + message.content + '<|im_end|>\\n' }}{% endgeneration %}" not in (

@@ -46,7 +46,12 @@ def _load_hf_local_generator(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tok_source = str(adapter_path) if adapter_path is not None else model_path
-    tokenizer = AutoTokenizer.from_pretrained(tok_source)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(tok_source)
+    except (OSError, ValueError):
+        if adapter_path is None:
+            raise
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
     if getattr(tokenizer, "pad_token_id", None) is None:
         tokenizer.pad_token = tokenizer.eos_token
 
