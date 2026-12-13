@@ -18,8 +18,10 @@ def build_system_prompt(
     tool_lines = [f"- {name}: {meta['description']}" for name, meta in catalog.items()]
     if tool_call_format == "granite":
         call_rule = (
-            '1. Call only the minimal required tools using <|tool_call|>[{"name": ..., '
-            '"arguments": {...}}] (or <tool_call>...</tool_call>).\n'
+            "1. Call only the minimal required tools using Granite 4.2 "
+            "<tool_call><function=tool_name><parameter=arg>value</parameter>"
+            "</function></tool_call> "
+            '(or <tool_call>{"tool_name": ..., "arguments": {...}}</tool_call>).\n'
         )
     elif tool_call_format == "xml":
         call_rule = (
@@ -29,7 +31,7 @@ def build_system_prompt(
     else:
         call_rule = (
             '1. Call only the minimal required tools using <tool_call>{"tool_name": ..., '
-            '"arguments": {...}}</tool_call> (or native <|tool_call|>).\n'
+            '"arguments": {...}}</tool_call> (or native Granite 4.2 <function=...> tags).\n'
         )
     return (
         "You are a Zero-Trust WealthTech MCP Data-Prep Sub-Agent.\n"

@@ -12,7 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
-from mcp_rlvr.core.training_utils import WallTimeGuard, build_transformers_wall_time_callback
+from mcp_rlvr.core.training_utils import (
+    WallTimeGuard,
+    build_transformers_wall_time_callback,
+    ensure_assistant_generation_tags,
+    prepare_messages_for_tokenizer,
+)
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
 
 
@@ -158,31 +163,66 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(config.model_name)
-        if getattr(tokenizer, "pad_token_id", None) is None:
-            tokenizer.pad_token = tokenizer.eos_token
         model = AutoModelForCausalLM.from_pretrained(
             config.model_name,
             torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
         )
         model.gradient_checkpointing_enable()
     else:
-        from unsloth import FastLanguageModel
+        try:
+            from unsloth import FastLanguageModel
 
-        model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=config.model_name,
-            max_seq_length=config.max_seq_length,
-            load_in_4bit=False,
-        )
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=config.lora_r,
-            lora_alpha=config.lora_alpha,
-            target_modules=config.lora_target_modules,
-            use_gradient_checkpointing="unsloth",
-            random_state=config.seed,
+            model, tokenizer = FastLanguageModel.from_pretrained(
+                model_name=config.model_name,
+                max_seq_length=config.max_seq_length,
+                load_in_4bit=False,
+            )
+            model = FastLanguageModel.get_peft_model(
+                model,
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                use_gradient_checkpointing="unsloth",
+                random_state=config.seed,
+            )
+        except (ImportError, NotImplementedError, ValueError):
+            from peft import LoraConfig, get_peft_model
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.model_name,
+                torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+            )
+            base_model.gradient_checkpointing_enable()
+            lora_cfg = LoraConfig(
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(base_model, lora_cfg)
+
+    if getattr(tokenizer, "pad_token_id", None) is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    has_gen_tags = ensure_assistant_generation_tags(tokenizer)
+    if not has_gen_tags:
+        print(
+            json.dumps(
+                {
+                    "event": "assistant_only_loss_disabled",
+                    "reason": "chat_template_missing_generation_tags",
+                }
+            ),
+            flush=True,
         )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    tpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(tpl, str) and "<tool_response>" in tpl:
+        dataset = dataset.map(
+            lambda row: {"messages": prepare_messages_for_tokenizer(row["messages"], tokenizer)}
+        )
     sft_args = SFTConfig(
         output_dir=str(config.output_dir),
         per_device_train_batch_size=config.per_device_train_batch_size,
@@ -193,7 +233,7 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         bf16=config.bf16,
         optim=resolved_optim,
         max_length=config.max_seq_length,
-        assistant_only_loss=True,
+        assistant_only_loss=has_gen_tags,
         save_strategy=config.save_strategy,
         save_steps=config.save_steps,
         save_total_limit=config.save_total_limit,

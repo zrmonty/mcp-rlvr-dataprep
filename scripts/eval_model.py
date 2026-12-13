@@ -16,6 +16,7 @@ from mcp_rlvr.core.gateway_sim import GatewayMiddleware
 from mcp_rlvr.core.opa_policy import PrincipalContext
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
 from mcp_rlvr.core.schemas import AuditReport, AuditStatus, ScenarioSpec
+from mcp_rlvr.core.training_utils import normalize_thinking_reply, prepare_messages_for_tokenizer
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
 
@@ -61,23 +62,29 @@ def _load_hf_local_generator(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     hf_model = hf_model.to(device)
     hf_model.eval()
+    if hasattr(getattr(hf_model, "config", None), "use_cache"):
+        hf_model.config.use_cache = True
 
     def _generate(messages: list[dict[str, str]]) -> str:
+        prepared = prepare_messages_for_tokenizer(messages, tokenizer)
         input_ids = tokenizer.apply_chat_template(
-            messages,
+            prepared,
             tokenize=True,
             add_generation_prompt=True,
             return_tensors="pt",
         ).to(hf_model.device)
+        attention_mask = torch.ones_like(input_ids)
         with torch.no_grad():
             out = hf_model.generate(
                 input_ids=input_ids,
+                attention_mask=attention_mask,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
                 pad_token_id=int(tokenizer.pad_token_id),
+                use_cache=True,
             )
         new_toks = out[0, input_ids.shape[1] :]
-        return str(tokenizer.decode(new_toks, skip_special_tokens=True))
+        return normalize_thinking_reply(str(tokenizer.decode(new_toks, skip_special_tokens=True)))
 
     return _generate
 

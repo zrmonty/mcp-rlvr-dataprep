@@ -18,7 +18,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import build_system_prompt, format_chat_prompt, format_tool_response
 from mcp_rlvr.core.schemas import ScenarioSpec
-from mcp_rlvr.core.training_utils import WallTimeGuard, build_transformers_wall_time_callback
+from mcp_rlvr.core.training_utils import (
+    WallTimeGuard,
+    build_transformers_wall_time_callback,
+    normalize_thinking_reply,
+    prepare_messages_for_tokenizer,
+)
 
 
 class GRPOTrainingConfig(BaseModel):
@@ -373,7 +378,9 @@ def _generate_turn_batch(
                 tok_lists: list[list[int]] = [
                     _to_int_list(
                         tokenizer.apply_chat_template(
-                            msgs, tokenize=True, add_generation_prompt=True
+                            prepare_messages_for_tokenizer(msgs, tokenizer),
+                            tokenize=True,
+                            add_generation_prompt=True,
                         )
                     )
                     for msgs in message_batches
@@ -436,7 +443,9 @@ def _generate_turn_batch(
 
                 results: list[tuple[str, list[int] | None, list[float] | None]] = []
                 for gen_ids, lps in extracted:
-                    reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    reply = normalize_thinking_reply(
+                        str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    )
                     results.append(
                         (
                             reply,
@@ -458,7 +467,7 @@ def _generate_turn_batch(
             fallback_results: list[tuple[str, list[int] | None, list[float] | None]] = []
             for msgs in message_batches:
                 input_ids = tokenizer.apply_chat_template(
-                    msgs,
+                    prepare_messages_for_tokenizer(msgs, tokenizer),
                     tokenize=True,
                     add_generation_prompt=True,
                     return_tensors="pt",
@@ -488,12 +497,16 @@ def _generate_turn_batch(
                         pad_token_id=pad_id,
                     )
                     del scores, sequences, gen_out
-                    reply = str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    reply = normalize_thinking_reply(
+                        str(tokenizer.decode(gen_ids, skip_special_tokens=True))
+                    )
                     fallback_results.append((reply, gen_ids, lps))
                 else:
                     new_tokens = sequences[0, prompt_len:]
                     del scores, sequences, gen_out
-                    reply = str(tokenizer.decode(new_tokens, skip_special_tokens=True))
+                    reply = normalize_thinking_reply(
+                        str(tokenizer.decode(new_tokens, skip_special_tokens=True))
+                    )
                     fallback_results.append((reply, None, None))
             return fallback_results
     finally:
@@ -551,7 +564,9 @@ def build_trl_rollout_func(
                     )
                     p_ids = _to_int_list(
                         tokenizer.apply_chat_template(
-                            chat_prompt, tokenize=True, add_generation_prompt=True
+                            prepare_messages_for_tokenizer(chat_prompt, tokenizer),
+                            tokenize=True,
+                            add_generation_prompt=True,
                         )
                     )
                     states.append(
@@ -597,11 +612,25 @@ def build_trl_rollout_func(
                         st["reward"] = float(reward)
                         if not done:
                             tool_msg = format_tool_response(obs.get("tool_results", []))
+                            prev_ids = st["prompt_ids"] + st["comp_ids"]
                             st["messages"].append({"role": "tool", "content": tool_msg})
-                            tool_seg = f"\n{tool_msg}\n"
-                            tool_toks = _to_int_list(
-                                tokenizer.encode(tool_seg, add_special_tokens=False)
+                            next_full_ids = _to_int_list(
+                                tokenizer.apply_chat_template(
+                                    prepare_messages_for_tokenizer(st["messages"], tokenizer),
+                                    tokenize=True,
+                                    add_generation_prompt=True,
+                                )
                             )
+                            if (
+                                len(next_full_ids) > len(prev_ids)
+                                and next_full_ids[: len(prev_ids)] == prev_ids
+                            ):
+                                tool_toks = next_full_ids[len(prev_ids) :]
+                            else:
+                                tool_seg = f"\n{tool_msg}\n"
+                                tool_toks = _to_int_list(
+                                    tokenizer.encode(tool_seg, add_special_tokens=False)
+                                )
                             st["comp_ids"].extend(tool_toks)
                             st["comp_mask"].extend([0] * len(tool_toks))
                             st["logprobs"].extend([0.0] * len(tool_toks))
@@ -693,22 +722,43 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         )
         model.gradient_checkpointing_enable()
     else:
-        from unsloth import FastLanguageModel
+        try:
+            from unsloth import FastLanguageModel
 
-        model, tokenizer = FastLanguageModel.from_pretrained(
-            model_name=config.model_name,
-            max_seq_length=config.max_seq_length,
-            load_in_4bit=False,
-            fast_inference=True,
-        )
-        model = FastLanguageModel.get_peft_model(
-            model,
-            r=config.lora_r,
-            lora_alpha=config.lora_alpha,
-            target_modules=config.lora_target_modules,
-            use_gradient_checkpointing="unsloth",
-            random_state=config.seed,
-        )
+            model, tokenizer = FastLanguageModel.from_pretrained(
+                model_name=config.model_name,
+                max_seq_length=config.max_seq_length,
+                load_in_4bit=False,
+                fast_inference=False,
+            )
+            model = FastLanguageModel.get_peft_model(
+                model,
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                use_gradient_checkpointing="unsloth",
+                random_state=config.seed,
+            )
+        except (ImportError, NotImplementedError, ValueError):
+            from peft import LoraConfig, get_peft_model
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+            base_model = AutoModelForCausalLM.from_pretrained(
+                config.model_name,
+                torch_dtype=torch.bfloat16 if config.bf16 else torch.float32,
+            )
+            base_model.gradient_checkpointing_enable()
+            lora_cfg = LoraConfig(
+                r=config.lora_r,
+                lora_alpha=config.lora_alpha,
+                target_modules=config.lora_target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(base_model, lora_cfg)
+
+    if getattr(tokenizer, "pad_token_id", None) is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
     scenario_lookup = (

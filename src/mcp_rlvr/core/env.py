@@ -27,11 +27,35 @@ _GRANITE_TOOL_CALL_RE = re.compile(
     r"<\|tool_call\|>\s*(.*?)(?=<\|tool_call\|>|<\|end_of_text\|>|<final_report>|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
+_GRANITE42_FUNC_RE = re.compile(
+    r"<function\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)</function>",
+    re.DOTALL | re.IGNORECASE,
+)
+_GRANITE42_PARAM_RE = re.compile(
+    r"<parameter\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)</parameter>",
+    re.DOTALL | re.IGNORECASE,
+)
+_STRICT_INT_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
 _FINAL_REPORT_RE = re.compile(r"<final_report>(.*?)</final_report>", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.DOTALL | re.IGNORECASE,
 )
+
+
+def _coerce_granite42_param_value(raw_val: str) -> Any:
+    """Coerce Granite 4.2 XML parameter text into JSON containers/bools/ints without floats."""
+    val = raw_val.strip()
+    if val.startswith(("[", "{")):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val
+    if val in {"true", "false", "null"}:
+        return json.loads(val)
+    if _STRICT_INT_RE.match(val):
+        return int(val)
+    return val
 
 
 class MCPDataPrepEnv:
@@ -198,6 +222,17 @@ class MCPDataPrepEnv:
             fence_match = _CODE_FENCE_RE.match(raw)
             if fence_match is not None:
                 raw = fence_match.group(1).strip()
+            func_matches = list(_GRANITE42_FUNC_RE.finditer(raw))
+            if func_matches:
+                for func_match in func_matches:
+                    func_name = func_match.group(1).strip()
+                    func_body = func_match.group(2)
+                    args = {
+                        p_match.group(1).strip(): _coerce_granite42_param_value(p_match.group(2))
+                        for p_match in _GRANITE42_PARAM_RE.finditer(func_body)
+                    }
+                    calls.append(ToolCall(tool_name=func_name, arguments=args))
+                continue
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError as exc:
