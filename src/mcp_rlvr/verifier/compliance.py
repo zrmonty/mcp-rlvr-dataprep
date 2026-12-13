@@ -6,6 +6,7 @@ import re
 
 from mcp_rlvr.core.schemas import AuditReport
 from mcp_rlvr.domains.wealthtech.tools.pii_guard import DeterministicPIIFloor
+from mcp_rlvr.domains.wealthtech.tools.prompt_guard import normalize_for_ipi_scan
 
 SEC_PROMISSORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("guaranteed", re.compile(r"\bguarantees?(?:d|ing)?\b", re.IGNORECASE)),
@@ -29,10 +30,12 @@ def run_compliance_check(report: AuditReport) -> tuple[bool, list[str]]:
         *(v for f in report.findings for v in f.evidence_metrics.values()),
     ]
     joined = "\n".join(text_segments)
+    normalized_text = normalize_for_ipi_scan(joined)
+    normalized_text = re.sub(r"[\u2010-\u2015\u2212]", "-", normalized_text)
 
     violations: list[str] = []
     for label, pattern in SEC_PROMISSORY_PATTERNS:
-        if pattern.search(joined) is not None:
+        if pattern.search(normalized_text) is not None:
             violations.append(f"SEC Marketing Rule prohibited term detected: '{label}'")
 
     for finding in _OUTPUT_PII_FLOOR.detect(joined):

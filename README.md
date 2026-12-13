@@ -74,6 +74,8 @@ When a request fails validation, policy, or downstream lookup, `GatewayMiddlewar
 | `GW_INPUT_INVALID` | `input_validate` | Schema validation error or out-of-window `due_date` |
 | `GW_RECORD_NOT_FOUND` | `connector_call` | Missing record (degrades cleanly on optional Orion or Zocks branches) |
 | `GW_CONN_UNAVAILABLE` | `connector_call` | Downstream connector outage (retryable with 30s delay) |
+| `GW_RATE_LIMIT_SF_HOUSEHOLDS` | `rate_limit` | Distinct household budget exceeded per session or window (retryable after 300s) |
+| `GW_CONN_PAYLOAD_TOO_LARGE` | `connector_call` | Response payload exceeded byte cap (fail-closed) |
 
 ## 4-Stage Deterministic Verifier
 
@@ -141,6 +143,7 @@ mcp-rlvr-dataprep/
     ├── test_world_determinism.py         # Seed determinism and database isolation
     ├── test_oracle_solvability.py        # 100 seeded episodes verified through the oracle
     ├── test_gateway_sim.py               # OPA RBAC, anti-bulk, PII masking, IPI blocks, HITL writes, wire parity
+    ├── test_edge_cases.py                # Shuffled GRPO routing, Unicode SEC bypasses, budgets, RMD boundaries
     ├── test_reward_hacks.py              # Adversarial checks against verifier loopholes
     ├── test_calc_and_scaffolds.py        # Decimal math, SECURE 2.0 RMD age rules, env turn caps, scaffolds
     └── test_zero_leak_sanitization.py    # Repo-wide scan blocking firm leaks, internal refs, and secret literals

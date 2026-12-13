@@ -157,6 +157,8 @@ class GatewayMiddleware:
         authorized_orion_household_id: str | None = None,
         hard_block_ipi_categories: frozenset[str] | None = None,
         hard_block_ipi_connectors: frozenset[str] | None = None,
+        max_payload_bytes: int = 65_536,
+        max_distinct_households: int = 10,
     ) -> None:
         self._authorized_household_id = authorized_household_id
         self._authorized_household_ids: set[str] = {authorized_household_id}
@@ -168,6 +170,9 @@ class GatewayMiddleware:
         self._principal = principal or PrincipalContext(actor_oid=acting_user_oid)
         self._opa_deny = opa_deny
         self._unavailable_sources = dict(unavailable_sources or {})
+        self._max_payload_bytes = max_payload_bytes
+        self._max_distinct_households = max_distinct_households
+        self._seen_households: set[str] = set()
         self._opa = LocalOPAPolicy(
             hard_block_ipi_categories=hard_block_ipi_categories,
             hard_block_ipi_connectors=hard_block_ipi_connectors,
@@ -380,6 +385,27 @@ class GatewayMiddleware:
         except PolicyDeniedError as exc:
             return self._map_policy_error(tool_name, arguments, exc)
 
+        if (
+            target_system in {"salesforce", "composite"}
+            and tool_name != "resolve_household_by_name"
+        ):
+            hh_arg = str(arguments.get("household_id", "")).strip()
+            if hh_arg:
+                if (
+                    hh_arg not in self._seen_households
+                    and len(self._seen_households) >= self._max_distinct_households
+                ):
+                    return self._error_result(
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        error_code="GW_RATE_LIMIT_SF_HOUSEHOLDS",
+                        stage="rate_limit",
+                        message="Hourly distinct household lookup limit reached for Salesforce.",
+                        retryable=True,
+                        retry_after_seconds=300,
+                    )
+                self._seen_households.add(hh_arg)
+
         handler = tool_meta["handler"]
         creds = self._build_credentials(tool_meta)
         redact_pii = decision.pii_redaction_required
@@ -467,6 +493,14 @@ class GatewayMiddleware:
             scrubbed = ipi_res.payload
 
         serialized = dumps_gateway_json(scrubbed)
+        if len(serialized.encode("utf-8")) > self._max_payload_bytes:
+            return self._error_result(
+                tool_name=tool_name,
+                arguments=arguments,
+                error_code="GW_CONN_PAYLOAD_TOO_LARGE",
+                stage="connector_call",
+                message="Downstream response exceeded gateway safety size limit.",
+            )
         if target_system in UNTRUSTED_EXTERNAL_SYSTEMS:
             llm_text = wrap_untrusted_envelope(
                 serialized,

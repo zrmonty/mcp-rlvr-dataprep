@@ -28,6 +28,10 @@ _GRANITE_TOOL_CALL_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _FINAL_REPORT_RE = re.compile(r"<final_report>(.*?)</final_report>", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 class MCPDataPrepEnv:
@@ -167,6 +171,9 @@ class MCPDataPrepEnv:
 
         for match in matches:
             raw = match.group(1).strip()
+            fence_match = _CODE_FENCE_RE.match(raw)
+            if fence_match is not None:
+                raw = fence_match.group(1).strip()
             try:
                 payload = json.loads(raw)
             except json.JSONDecodeError as exc:

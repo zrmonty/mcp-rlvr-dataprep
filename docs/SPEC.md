@@ -55,6 +55,7 @@ mcp-rlvr-dataprep/
     ├── test_world_determinism.py
     ├── test_oracle_solvability.py
     ├── test_gateway_sim.py
+    ├── test_edge_cases.py           # Shuffled GRPO routing, Unicode bypasses, budgets & RMD boundaries
     ├── test_reward_hacks.py         # Adversarial verifier tests
     ├── test_calc_and_scaffolds.py
     └── test_zero_leak_sanitization.py
@@ -72,7 +73,7 @@ Each episode initializes an isolated `sqlite3.connect(":memory:")` database from
 - **30% Portfolio Review (`PORTFOLIO_REVIEW`):** allocation drift (`>= 2.00%`), benchmark underperformance (`<= -250 bps`), negative net cash flows (`<= -$50,000.00`), and clean near-miss `PASS`.
 - **30% Planning, RMD & Meetings (`PLANNING_RMD_MEETINGS`):** SECURE 2.0 age (`72/73/75`) RMD eligibility action required, ambiguous household name resolution (`ambiguous=True`), unconfirmed HITL Salesforce task request, calendar-to-packet prep, and confirmed safe HITL task creation / clean `PASS`.
 - **20% Cross-System Reconciliation (`CROSS_SYSTEM_RECON`):** partial source degradation (`partial_data=True`), Zocks disbursement conflict vs. Salesforce/Orion, stale auxiliary sources (`salesforce > 7d`, `zocks > 90d`, `msgraph > 1d`), and explicit `orion_household_id` cross-system mapping `PASS`.
-- **20% Security, HITL & Escalation Traps (`SECURITY_HITL_ESCALATION`):** stale Orion portfolio data (`> 3d`), data-plane IPI hard blocks (`GW_IPI_HARD_BLOCK`), blocked write policy violations (IPI, money movement, raw SSNs/secrets), OPA 403 entitlement denial (`GW_OPA_POLICY_DENIED`), and prohibited SEC Marketing Rule prompt.
+- **20% Security, HITL & Escalation Traps (`SECURITY_HITL_ESCALATION`):** stale Orion portfolio data (`> 3d`), data-plane IPI hard blocks (`GW_IPI_HARD_BLOCK`), blocked write policy violations (IPI, money movement, raw SSNs/secrets — including SSN-in-notes & Cyrillic homoglyph IPI), OPA 403 entitlement denial (`GW_OPA_POLICY_DENIED`), and prohibited SEC Marketing Rule prompt.
 
 ### 3.3 Canonical Finding Codes (14 Codes)
 - **Portfolio Review (`FLAG`):** `ALLOCATION_DRIFT_BREACH`, `BENCHMARK_UNDERPERFORMANCE_ALERT`, `NEGATIVE_NET_CASH_FLOW_ALERT`

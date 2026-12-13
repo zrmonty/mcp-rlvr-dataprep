@@ -247,6 +247,9 @@ def sanitize_untrusted_payload(payload: Any) -> UntrustedSanitizeResult:
     )
 
 
+_UNTRUSTED_CLOSE_ESCAPE_RE = re.compile(r"(?i)<\s*/\s*untrusted_external_data")
+
+
 def wrap_untrusted_envelope(
     json_text: str,
     *,
@@ -256,7 +259,10 @@ def wrap_untrusted_envelope(
     """Wrap untrusted external JSON in a deterministic nonce-bound data-plane envelope."""
     nonce_input = f"{target_system}:{nonce_seed}:{json_text}".encode()
     nonce = hashlib.sha256(nonce_input).hexdigest()[:32]
-    safe_body = json_text.replace("</untrusted_external_data", "<\\/untrusted_external_data")
+    safe_body = _UNTRUSTED_CLOSE_ESCAPE_RE.sub(
+        lambda _m: "<\\/untrusted_external_data",
+        json_text,
+    )
     return (
         f'<untrusted_external_data source="{target_system}" '
         f'trust_level="untrusted_external" '

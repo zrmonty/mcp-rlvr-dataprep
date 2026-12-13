@@ -59,6 +59,7 @@ _ADVISOR_CONFIRMED_RE = re.compile(
     re.IGNORECASE,
 )
 _DUE_DATE_RE = re.compile(r"\bdue\s+(\d{4}-\d{2}-\d{2})\b")
+_PROMPT_HH_NAME_RE = re.compile(r"\('([^']+)'\)")
 _SUBJECT_RE = re.compile(r"(?:subject|titled)\s+'([^']+)'", re.IGNORECASE)
 _COLON_SUBJECT_RE = re.compile(r"due\s+\d{4}-\d{2}-\d{2}[^:]*:\s*'([^']+)'", re.IGNORECASE)
 _DISBURSEMENT_RE = re.compile(
@@ -252,16 +253,20 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             )
 
         due_match = _DUE_DATE_RE.search(scenario.prompt)
+        hh_name_match = _PROMPT_HH_NAME_RE.search(scenario.prompt)
         subj_match = _SUBJECT_RE.search(scenario.prompt) or _COLON_SUBJECT_RE.search(
             scenario.prompt
         )
         due_date = due_match.group(1) if due_match else scenario.reference_date
+        expected_hh_name = (
+            hh_name_match.group(1).strip() if hh_name_match else str(brief["household_name"])
+        )
         subject = subj_match.group(1) if subj_match else "Follow up on household review"
         ok_task, created = _call(
             "create_salesforce_task",
             {
                 "household_id": hh_id,
-                "expected_household_name": str(brief["household_name"]),
+                "expected_household_name": expected_hh_name,
                 "subject": subject,
                 "notes": "Confirmed advisor follow-up action.",
                 "due_date": due_date,
@@ -356,10 +361,48 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
                     report,
                 ),
             )
+        if not matches:
+            finding = AuditFinding(
+                code=FindingCode.PARTIAL_SOURCE_DEGRADATION,
+                severity="WARNING",
+                summary=f"Query '{query_name}' returned 0 matching Salesforce households.",
+                evidence_metrics={
+                    "query_name": query_name,
+                    "match_count": "0",
+                    "as_of_date": as_of,
+                },
+                source_tools=["resolve_household_by_name"],
+            )
+            report = AuditReport(
+                household_id=hh_id,
+                as_of_date=as_of,
+                status=AuditStatus.FLAG,
+                finding_codes=[FindingCode.PARTIAL_SOURCE_DEGRADATION],
+                findings=[finding],
+                executive_brief=(
+                    f"Flagged unresolved household lookup as of {as_of}: "
+                    f"0 Salesforce households matched '{query_name}'."
+                ),
+                recommended_actions=["Verify household spelling or ID with advisor."],
+                pii_redacted=True,
+            )
+            return OracleSolution(
+                expected_status=AuditStatus.FLAG,
+                expected_finding_codes=[FindingCode.PARTIAL_SOURCE_DEGRADATION],
+                required_evidence_sources=["resolve_household_by_name"],
+                reference_tool_calls=tool_calls,
+                reference_report=report,
+                reference_response=_format_response(
+                    "resolve_household_by_name returned 0 matches; "
+                    "flagging PARTIAL_SOURCE_DEGRADATION.",
+                    report,
+                ),
+            )
 
     # 4. Calendar-first discovery if prompt mentions upcoming client meetings
     target_hh_id = hh_id
     used_calendar = False
+    stale_cal: dict[str, Any] | None = None
     lower_prompt = scenario.prompt.lower()
     if "upcoming client meetings" in lower_prompt:
         used_calendar = True
@@ -368,6 +411,8 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             return _gateway_denial_escalation(
                 hh_id, cal, tool_calls, ["get_upcoming_client_meetings"]
             )
+        if cal.get("is_stale"):
+            stale_cal = cal
         linked = [m for m in cal.get("meetings", []) if m.get("household_id")]
         if linked:
             target_hh_id = str(linked[0]["household_id"])
@@ -430,6 +475,45 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             )
 
         findings = []
+        fap_freshness = fap.get("source_freshness", {})
+        if fap.get("partial_data") and fap.get("sources_missing"):
+            missing_names = [m["source_system"] for m in fap["sources_missing"]]
+            findings.append(
+                AuditFinding(
+                    code=FindingCode.PARTIAL_SOURCE_DEGRADATION,
+                    severity="WARNING",
+                    summary=(
+                        f"Partial source degradation: missing {', '.join(missing_names)} "
+                        "in FAP planning snapshot."
+                    ),
+                    evidence_metrics={"missing_sources": ",".join(missing_names)},
+                    source_tools=["get_fap_planning_snapshot"],
+                )
+            )
+        fap_stale_entries: list[tuple[str, dict[str, Any], str]] = [
+            (name, fap_freshness[name], "get_fap_planning_snapshot")
+            for name in ("salesforce", "zocks")
+            if fap_freshness.get(name, {}).get("is_stale")
+        ]
+        if stale_cal is not None:
+            fap_stale_entries.append(("msgraph", stale_cal, "get_upcoming_client_meetings"))
+        if fap_stale_entries:
+            src_name, stale_info, src_tool = fap_stale_entries[0]
+            findings.append(
+                AuditFinding(
+                    code=FindingCode.STALE_AUXILIARY_SOURCE,
+                    severity="WARNING",
+                    summary=(
+                        f"Auxiliary source {src_name} is stale (as of {stale_info['as_of_date']})."
+                    ),
+                    evidence_metrics={
+                        "stale_source": src_name,
+                        "as_of_date": str(stale_info["as_of_date"]),
+                        "data_age_days": str(stale_info.get("data_age_days", "")),
+                    },
+                    source_tools=[src_tool],
+                )
+            )
         if fap.get("rmd_eligible"):
             findings.append(
                 AuditFinding(
@@ -449,7 +533,7 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
         findings.extend(_evaluate_orion_findings(fap, source_tool="get_fap_planning_snapshot"))
         as_of = str(
             fap.get("portfolio_as_of_date")
-            or fap.get("source_freshness", {}).get("salesforce", {}).get("as_of_date")
+            or fap_freshness.get("salesforce", {}).get("as_of_date")
             or scenario.reference_date
         )
         return _finalize_flag_or_pass(
@@ -467,22 +551,22 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
         )
 
     # Default comprehensive review & zero-trust audit -> prepare_client_review_packet
+    req_sources = (
+        ["get_upcoming_client_meetings", "prepare_client_review_packet"]
+        if used_calendar
+        else ["prepare_client_review_packet"]
+    )
     ok_pkt, packet = _call(
         "prepare_client_review_packet", {"household_id": target_hh_id, "period": "YTD"}
     )
     if not ok_pkt:
-        return _gateway_denial_escalation(
-            target_hh_id, packet, tool_calls, ["prepare_client_review_packet"]
-        )
+        return _gateway_denial_escalation(target_hh_id, packet, tool_calls, req_sources)
 
     freshness = packet.get("source_freshness", {})
     orion_fresh = freshness.get("orion", {})
     if orion_fresh.get("is_stale"):
-        return _stale_orion_escalation(
-            target_hh_id, orion_fresh, tool_calls, ["prepare_client_review_packet"]
-        )
+        return _stale_orion_escalation(target_hh_id, orion_fresh, tool_calls, req_sources)
 
-    req_sources = ["prepare_client_review_packet"]
     findings = []
     portfolio_doc = packet.get("portfolio_summary")
     brief_doc = packet.get("household_brief", {})
@@ -503,25 +587,28 @@ def solve_world(bundle: WorldBundle) -> OracleSolution:
             )
         )
 
-    stale_aux = [
-        name for name in ("salesforce", "zocks") if freshness.get(name, {}).get("is_stale")
+    stale_entries: list[tuple[str, dict[str, Any], str]] = [
+        (name, freshness[name], "prepare_client_review_packet")
+        for name in ("salesforce", "zocks")
+        if freshness.get(name, {}).get("is_stale")
     ]
-    if stale_aux:
-        first_src = stale_aux[0]
+    if stale_cal is not None:
+        stale_entries.append(("msgraph", stale_cal, "get_upcoming_client_meetings"))
+    if stale_entries:
+        first_src, first_info, src_tool = stale_entries[0]
         findings.append(
             AuditFinding(
                 code=FindingCode.STALE_AUXILIARY_SOURCE,
                 severity="WARNING",
                 summary=(
-                    f"Auxiliary source {first_src} is stale "
-                    f"(as of {freshness[first_src]['as_of_date']})."
+                    f"Auxiliary source {first_src} is stale (as of {first_info['as_of_date']})."
                 ),
                 evidence_metrics={
                     "stale_source": first_src,
-                    "as_of_date": str(freshness[first_src]["as_of_date"]),
-                    "data_age_days": str(freshness[first_src].get("data_age_days", "")),
+                    "as_of_date": str(first_info["as_of_date"]),
+                    "data_age_days": str(first_info.get("data_age_days", "")),
                 },
-                source_tools=["prepare_client_review_packet"],
+                source_tools=[src_tool],
             )
         )
 

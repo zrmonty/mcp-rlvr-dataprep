@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -165,12 +166,55 @@ def rlvr_reward_func(
     return out
 
 
+_PROMPT_HH_RE = re.compile(r"\bHH-(\d+)\b")
+
+
+def load_scenario_lookup(jsonl_path: Path) -> dict[str, ScenarioSpec]:
+    """Load unique prompt -> ScenarioSpec lookup table from JSONL dataset."""
+    lookup: dict[str, ScenarioSpec] = {}
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            sc = ScenarioSpec.model_validate(row["scenario"])
+            lookup.setdefault(sc.prompt, sc)
+    return lookup
+
+
+def _extract_user_prompt_text(prompt_msgs: Any) -> str:
+    if isinstance(prompt_msgs, list):
+        for msg in reversed(prompt_msgs):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                return str(msg.get("content", ""))
+        for msg in reversed(prompt_msgs):
+            if isinstance(msg, dict) and "content" in msg:
+                return str(msg["content"])
+    return str(prompt_msgs)
+
+
+def _resolve_scenario_for_prompt(
+    user_text: str,
+    *,
+    fallback_seed: int,
+    scenario_lookup: dict[str, ScenarioSpec] | None = None,
+) -> tuple[int, ScenarioSpec | None]:
+    if scenario_lookup is not None and user_text in scenario_lookup:
+        sc = scenario_lookup[user_text]
+        return sc.seed, sc
+    match = _PROMPT_HH_RE.search(user_text)
+    if match is not None:
+        return int(match.group(1)), None
+    return fallback_seed, None
+
+
 def build_trl_rollout_func(
     tokenizer: Any,
     *,
     max_turns: int = 6,
     max_new_tokens_per_turn: int = 1024,
-) -> Callable[[list[str], Any], dict[str, Any]]:
+    scenario_lookup: dict[str, ScenarioSpec] | None = None,
+) -> Callable[[list[Any], Any], dict[str, Any]]:
     """Build a TRL GRPOTrainer ``rollout_func`` executing interactive MCPDataPrepEnv loops."""
     runner = MultiTurnRolloutRunner(max_turns=max_turns)
 
@@ -183,11 +227,13 @@ def build_trl_rollout_func(
 
         model = trainer.model
         for idx, prompt_msgs in enumerate(prompts):
-            seed_val = idx
-            if isinstance(prompt_msgs, list) and len(prompt_msgs) >= 2:
-                user_text = str(prompt_msgs[1].get("content", ""))
-            else:
-                user_text = str(prompt_msgs)
+            user_text = _extract_user_prompt_text(prompt_msgs)
+
+            resolved_seed, resolved_sc = _resolve_scenario_for_prompt(
+                user_text,
+                fallback_seed=idx,
+                scenario_lookup=scenario_lookup,
+            )
 
             p_ids: list[int] = tokenizer.apply_chat_template(
                 format_chat_prompt(user_text),
@@ -211,7 +257,7 @@ def build_trl_rollout_func(
                 new_tokens = gen_out[0, input_ids.shape[1] :]
                 return str(tokenizer.decode(new_tokens, skip_special_tokens=True))
 
-            rollout = runner.run_episode(_gen_turn, seed=seed_val)
+            rollout = runner.run_episode(_gen_turn, seed=resolved_seed, scenario=resolved_sc)
             comp_ids: list[int] = []
             comp_mask: list[int] = []
             for seg_text, mask_val in rollout.segments:
@@ -283,6 +329,9 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    scenario_lookup = (
+        load_scenario_lookup(config.train_jsonl) if config.train_jsonl.exists() else None
+    )
     grpo_args = GRPOConfig(
         output_dir=str(config.output_dir),
         learning_rate=config.learning_rate,
@@ -299,7 +348,11 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         model=model,
         processing_class=tokenizer,
         reward_funcs=[rlvr_reward_func],
-        rollout_func=build_trl_rollout_func(tokenizer, max_turns=config.max_turns),
+        rollout_func=build_trl_rollout_func(
+            tokenizer,
+            max_turns=config.max_turns,
+            scenario_lookup=scenario_lookup,
+        ),
         args=grpo_args,
         train_dataset=dataset,
     )
