@@ -4,6 +4,12 @@ Operational runbook mapping the 200 H100-hour compute budget cleanly to commands
 
 Every long GPU run defaults to saving rolling step checkpoints every 50 optimizer steps (`--save-steps 50 --save-total-limit 4`) and supports instant resumption via `--resume-from-checkpoint latest`.
 
+## Colab Lifecycle & Idle-Shutdown Policy
+
+Follow [COLAB_ICM.md](COLAB_ICM.md) on every Colab session:
+- Always name sessions (`colab new -s <name> --gpu H100`) and write checkpoints to durable storage (e.g., `/content/drive/MyDrive/...`) rather than ephemeral `/content`.
+- **Always stop the VM immediately** when a stage finishes, fails, or pauses (`colab stop -s <name>`) and verify zero lingering runtimes with `colab sessions`.
+
 ---
 
 ## Stage 1: Baseline & Failure-Mode Error Analysis (~15–25 H100 hrs)
