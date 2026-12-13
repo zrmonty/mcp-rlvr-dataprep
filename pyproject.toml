@@ -1,0 +1,53 @@
+[project]
+name = "mcp-rlvr-dataprep"
+version = "0.1.0"
+description = "Enterprise Zero-Trust MCP Data-Prep Sub-Agent & RLVR Framework (WealthTech reference domain)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "pydantic>=2.10,<3.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/zrmonty/mcp-rlvr-dataprep"
+Repository = "https://github.com/zrmonty/mcp-rlvr-dataprep"
+"Companion Gateway" = "https://github.com/zrmonty/mcp-gateway-spine"
+
+[project.optional-dependencies]
+train = [
+    "trl>=0.15",
+    "datasets>=3.0",
+    "transformers>=4.49",
+    "accelerate>=1.0",
+    "peft>=0.14",
+]
+adapters = [
+    "psycopg[binary]>=3.2",
+    "redis>=5.0",
+    "httpx>=0.28",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.9",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_rlvr"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
