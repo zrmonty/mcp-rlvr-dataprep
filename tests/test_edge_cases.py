@@ -6,6 +6,7 @@ import json
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from mcp_rlvr.core.schemas import (
     ToolResult,
     Trajectory,
 )
+from mcp_rlvr.core.training_utils import WallTimeGuard
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.tools.pii_guard import derive_age_context
 from mcp_rlvr.domains.wealthtech.tools.prompt_guard import wrap_untrusted_envelope
@@ -538,3 +540,51 @@ def test_checkpoint_cadence_cli_and_resume_resolution(tmp_path: Path) -> None:
     assert grpo_dry["config"]["save_strategy"] == "steps"
     assert grpo_dry["config"]["save_steps"] == 75
     assert grpo_dry["resolved_resume_checkpoint"] == str(ckpt_dir / "checkpoint-150")
+
+
+def test_wall_time_wind_down_guard_and_cli_flags() -> None:
+    """Verify 24h Colab wind-down guard triggers clean save+stop and CLI flags parse cleanly."""
+    now = [1_000.0]
+    guard = WallTimeGuard(22.0, clock=lambda: now[0])
+    state = SimpleNamespace(global_step=150)
+    control = SimpleNamespace(should_save=False, should_training_stop=False)
+
+    # At 21.5h elapsed -> continue training normally
+    now[0] += 21.5 * 3600.0
+    assert guard.should_stop() is False
+    guard.on_step_end(state, control)
+    assert control.should_save is False
+    assert control.should_training_stop is False
+    assert guard.triggered is False
+    assert guard.triggered_step is None
+
+    # At 22.0h elapsed -> trigger graceful save + stop
+    now[0] += 0.5 * 3600.0
+    assert guard.should_stop() is True
+    guard.on_step_end(state, control)
+    assert control.should_save is True
+    assert control.should_training_stop is True
+    assert guard.triggered is True
+    assert guard.triggered_step == 150
+
+    for bad_hours in (0.0, -2.5):
+        with pytest.raises(ValueError):
+            WallTimeGuard(bad_hours)
+        with pytest.raises(ValidationError):
+            SFTWarmupConfig(max_wall_time_hours=bad_hours)
+        with pytest.raises(ValidationError):
+            GRPOTrainingConfig(max_wall_time_hours=bad_hours)
+
+    sft_ns = parse_sft_args(["--max-wall-time-hours", "22.0"])
+    grpo_ns = parse_grpo_args(["--max-wall-time-hours", "22.0"])
+    assert sft_ns.model_name == "ibm-granite/granite-4.2-8b"
+    assert grpo_ns.model_name == "ibm-granite/granite-4.2-8b"
+    assert sft_ns.max_wall_time_hours == 22.0
+    assert grpo_ns.max_wall_time_hours == 22.0
+
+    sft_dry = run_sft_warmup(SFTWarmupConfig(max_wall_time_hours=22.0), dry_run=True)
+    grpo_dry = run_training(GRPOTrainingConfig(max_wall_time_hours=22.0), dry_run=True)
+    assert sft_dry["config"]["model_name"] == "ibm-granite/granite-4.2-8b"
+    assert sft_dry["config"]["max_wall_time_hours"] == 22.0
+    assert grpo_dry["config"]["model_name"] == "ibm-granite/granite-4.2-8b"
+    assert grpo_dry["config"]["max_wall_time_hours"] == 22.0

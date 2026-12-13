@@ -7,8 +7,8 @@ Every long GPU run defaults to saving rolling step checkpoints every 50 optimize
 ## Colab Lifecycle & Idle-Shutdown Policy
 
 Follow [COLAB_ICM.md](COLAB_ICM.md) on every Colab session:
-- Always name sessions (`colab new -s <name> --gpu H100`) and write checkpoints to durable storage (e.g., `/content/drive/MyDrive/...`) rather than ephemeral `/content`.
-- **Always stop the VM immediately** when a stage finishes, fails, or pauses (`colab stop -s <name>`) and verify zero lingering runtimes with `colab sessions`.
+- Always name sessions (`colab new -s <name> --gpu H100`), write checkpoints to durable Google Drive storage (`/content/drive/MyDrive/mcp-rlvr/outputs/...`), and pass `--max-wall-time-hours 22.0` so training saves a final checkpoint and winds down cleanly 2 hours before Colab's 24-hour runtime cutoff.
+- **Always stop the VM immediately** when a stage finishes, fails, winds down, or pauses (`colab stop -s <name>`) and verify zero lingering runtimes with `colab sessions`.
 
 ---
 
@@ -22,7 +22,7 @@ uv run python scripts/generate_dataset.py --train-count 3000 --eval-count 300 --
 
 # 2. SFT warmup on Granite 4.2 8B (~187 steps/epoch, saves checkpoints every 50 steps)
 uv run python scripts/train_sft.py `
-  --model-name ibm-granite/granite-4.2-8b-instruct `
+  --model-name ibm-granite/granite-4.2-8b `
   --training-mode lora `
   --domain-pack core_8 `
   --train-jsonl data/train_scenarios.jsonl `
@@ -43,7 +43,7 @@ uv run python scripts/train_grpo.py `
 # 4. Run full diagnostic error analysis (confusion matrix, per-code F1, failure dump JSONL)
 uv run python scripts/eval_model.py `
   --backend hf-local `
-  --model ibm-granite/granite-4.2-8b-instruct `
+  --model ibm-granite/granite-4.2-8b `
   --adapter-path outputs/s1-granite-grpo `
   --eval-jsonl data/eval_scenarios.jsonl `
   --domain-pack core_8 `
@@ -72,7 +72,7 @@ uv run python scripts/generate_dataset.py `
 
 # Train Granite 4.2 8B on diverse 30k set with 50-step rolling checkpoints
 uv run python scripts/train_sft.py `
-  --model-name ibm-granite/granite-4.2-8b-instruct `
+  --model-name ibm-granite/granite-4.2-8b `
   --domain-pack core_8 `
   --train-jsonl data/v2_compound_core8/train_scenarios.jsonl `
   --output-dir outputs/s2-granite-sft `
@@ -112,7 +112,7 @@ uv run python scripts/generate_dataset.py `
   --workers 8
 
 uv run python scripts/train_sft.py `
-  --model-name ibm-granite/granite-4.2-8b-instruct `
+  --model-name ibm-granite/granite-4.2-8b `
   --domain-pack ria_extended `
   --train-jsonl data/v3_ria_extended/train_scenarios.jsonl `
   --output-dir outputs/s3-granite-ria-sft `
@@ -138,7 +138,7 @@ Compare LoRA against full-parameter optimization (`--training-mode full` with gr
 ```powershell
 # Full-parameter fine-tuning run on Granite 4.2 8B
 uv run python scripts/train_sft.py `
-  --model-name ibm-granite/granite-4.2-8b-instruct `
+  --model-name ibm-granite/granite-4.2-8b `
   --training-mode full `
   --domain-pack ria_extended `
   --learning-rate 1e-5 `

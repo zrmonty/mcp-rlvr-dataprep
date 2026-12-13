@@ -37,6 +37,43 @@ Operational Instruction & Context Module (ICM) governing all Google Colab GPU/CP
 
 ---
 
+## 3a. 24-Hour Runtime Limit & Graceful Wind-Down Relay
+
+Google Colab enforces a hard **24-hour** maximum runtime per VM session. Never let a training job get hard-killed mid-step at hour 24:
+
+1. Always pass `--max-wall-time-hours 22.0` (leaving a 2-hour safety buffer before the 24-hour cutoff) alongside `--save-steps 50` and `--output-dir /content/drive/MyDrive/mcp-rlvr/outputs/<run>`:
+   ```bash
+   uv run python scripts/train_grpo.py \
+     --model-name /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft \
+     --output-dir /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-grpo \
+     --save-steps 50 \
+     --max-wall-time-hours 22.0 \
+     --resume-from-checkpoint latest
+   ```
+2. At hour 22, `WallTimeGuard` sets `control.should_save = True` and `control.should_training_stop = True`, writes a clean `checkpoint-<step>` (weights + optimizer + scheduler + RNG state) to Google Drive, logs `{"event": "wall_time_wind_down", ...}`, and exits cleanly.
+3. Immediately stop the VM (`colab stop -s <name>`) and verify `colab sessions` is empty.
+4. Start the next Colab session, re-mount Drive, and re-run the exact same command with `--resume-from-checkpoint latest` to continue from the exact saved optimizer step.
+
+---
+
+## 3b. Google Drive Storage Layout
+
+When Google Drive is mounted inside a Colab VM (`colab drivemount -s <name>` or `drive.mount('/content/drive')`), your Drive root maps directly as:
+
+- **Inside Colab VM:** `/content/drive/MyDrive/mcp-rlvr/`
+- **In Google Drive Web UI:** `My Drive > mcp-rlvr`
+
+Recommended directory layout:
+- `/content/drive/MyDrive/mcp-rlvr/data/` — datasets (`train_scenarios.jsonl`, `eval_scenarios.jsonl`, `eval_ood_scenarios.jsonl`)
+- `/content/drive/MyDrive/mcp-rlvr/outputs/<run>/` — rolling `checkpoint-*` folders and final adapter/model weights
+- `/content/drive/MyDrive/mcp-rlvr/evals/` — `s0_base_eval.json`, `s1_eval.json`, `s1_failures.jsonl`
+
+Storage budget guidance:
+- **LoRA runs** (`--training-mode lora`, `--save-total-limit 4`): ~`150–350 MB` per checkpoint (~`1–1.5 GB` total).
+- **Full-parameter runs** (`--training-mode full`, 8B weights + 8-bit AdamW state): ~`25–32 GB` per checkpoint — set `--save-total-limit 2` (~`50–65 GB` total) and confirm `100 GB+` free Drive quota first.
+
+---
+
 ## 4. Incident & Recovery Playbook
 
 | Symptom | Likely Cause | Action |

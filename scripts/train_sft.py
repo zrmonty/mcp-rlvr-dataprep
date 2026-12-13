@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
 from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
+from mcp_rlvr.core.training_utils import WallTimeGuard, build_transformers_wall_time_callback
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
 
 
@@ -20,7 +21,7 @@ class SFTWarmupConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    model_name: str = "ibm-granite/granite-4.2-8b-instruct"
+    model_name: str = "ibm-granite/granite-4.2-8b"
     training_mode: Literal["lora", "full"] = "lora"
     domain_pack: Literal["core_8", "ria_extended"] = "core_8"
     tool_call_format: Literal["auto", "xml", "granite"] = "auto"
@@ -53,6 +54,7 @@ class SFTWarmupConfig(BaseModel):
     save_safetensors: bool = True
     logging_steps: int = Field(default=10, ge=1, le=100)
     resume_from_checkpoint: str | None = None
+    max_wall_time_hours: float | None = Field(default=None, gt=0.0, le=168.0)
     seed: int = 42
 
 
@@ -199,11 +201,18 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         logging_steps=config.logging_steps,
         seed=config.seed,
     )
+    wall_guard = (
+        WallTimeGuard(config.max_wall_time_hours)
+        if config.max_wall_time_hours is not None
+        else None
+    )
+    callbacks = [build_transformers_wall_time_callback(wall_guard)] if wall_guard else None
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
         args=sft_args,
         train_dataset=dataset,
+        callbacks=callbacks,
     )
     trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(str(config.output_dir))
@@ -216,13 +225,15 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         "resumed_from": resume_ckpt,
         "save_strategy": config.save_strategy,
         "save_steps": config.save_steps,
+        "wound_down_for_wall_time": bool(wall_guard.triggered) if wall_guard else False,
+        "wound_down_step": wall_guard.triggered_step if wall_guard else None,
     }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SFT warmup harness for 4B-8B SLMs.")
     parser.add_argument("--dry-run", action="store_true", help="Validate config without GPU.")
-    parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b-instruct")
+    parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b")
     parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
     parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
@@ -257,6 +268,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Checkpoint path or 'latest' to auto-resume from output_dir.",
     )
+    parser.add_argument(
+        "--max-wall-time-hours",
+        type=float,
+        default=None,
+        help="Gracefully save a checkpoint and stop after N hours (e.g. 22.0 for Colab 24h limit).",
+    )
     return parser.parse_args(argv)
 
 
@@ -277,6 +294,7 @@ def main(argv: list[str] | None = None) -> None:
         save_total_limit=args.save_total_limit,
         logging_steps=args.logging_steps,
         resume_from_checkpoint=args.resume_from_checkpoint,
+        max_wall_time_hours=args.max_wall_time_hours,
     )
     print(json.dumps(run_sft_warmup(cfg, dry_run=args.dry_run), indent=2))
 
