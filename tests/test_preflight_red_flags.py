@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
+import json
 import re
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +20,7 @@ from mcp_rlvr.core.training_utils import (
     verify_trl_grpo_rollout_support,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
+from mcp_rlvr.domains.wealthtech.skinner import OpenAICompatibleTextSkinner
 from mcp_rlvr.domains.wealthtech.world import build_world
 from mcp_rlvr.verifier.rubric import verify_trajectory
 from scripts.eval_model import evaluate_scenarios
@@ -382,3 +386,128 @@ def test_generate_dataset_multiworker_part_files_match_single_worker(tmp_path: P
         "eval_scenarios.jsonl",
         "train_scenarios.jsonl",
     ]
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        del args
+
+
+def test_openai_compat_skinner_gemini_omits_seed_and_retries_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Gemini endpoint omits `seed`, passes custom api_key_env, and retries HTTP 429."""
+    monkeypatch.setenv("TEST_GEMINI_KEY", "synthetic-test-token")
+    monkeypatch.setattr("mcp_rlvr.domains.wealthtech.skinner.time.sleep", lambda _s: None)
+
+    seen_payloads: list[dict[str, Any]] = []
+    seen_headers: list[dict[str, str]] = []
+    attempts = {"n": 0}
+
+    def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
+        del timeout
+        attempts["n"] += 1
+        seen_payloads.append(json.loads(req.data.decode("utf-8")))
+        seen_headers.append(dict(req.header_items()))
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                429,
+                "Too Many Requests",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "rate limit"}'),
+            )
+        return _FakeHTTPResponse(
+            {"choices": [{"message": {"content": "```\nQuick Slack check for HH-1001\n```"}}]}
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    skinner = OpenAICompatibleTextSkinner(
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-3.5-flash-lite",
+        api_key_env="TEST_GEMINI_KEY",
+    )
+    out = skinner.skin_prompt("Run portfolio review for HH-1001.", seed=42)
+    assert out == "Quick Slack check for HH-1001"
+    assert attempts["n"] == 2
+    assert "seed" not in seen_payloads[0]
+    assert seen_headers[0].get("Authorization") == "Bearer synthetic-test-token"
+
+
+def test_openai_compat_skinner_retries_without_seed_on_http_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-Google endpoints that reject `seed` automatically retry without `seed`."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
+        del timeout
+        payload = json.loads(req.data.decode("utf-8"))
+        seen_payloads.append(payload)
+        if "seed" in payload:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                hdrs={},  # type: ignore[arg-type]
+                fp=io.BytesIO(b'{"error": "Unknown field: seed"}'),
+            )
+        return _FakeHTTPResponse({"choices": [{"message": {"content": "Rewritten prompt"}}]})
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    skinner = OpenAICompatibleTextSkinner(
+        base_url="http://localhost:8000/v1",
+        model="local-model",
+    )
+    assert skinner.skin_prompt("Check HH-1002.", seed=7) == "Rewritten prompt"
+    assert "seed" in seen_payloads[0]
+    assert "seed" not in seen_payloads[1]
+
+
+def test_generate_dataset_openai_compat_threaded_and_pass2_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify threaded openai_compat preserves seed order and falls back safely on Pass-2 drift."""
+
+    def _fake_skin_prompt(self: OpenAICompatibleTextSkinner, prompt: str, *, seed: int) -> str:
+        del self
+        # Deliberately break Pass-2 invariance on seed 10001 (and its retry seed) by injecting
+        # a prohibited promissory claim so generator must fall back to AdvisorLinguisticSkinner.
+        if seed in {10_001, 1_010_001}:
+            return f"Promise guaranteed risk-free returns for {prompt}"
+        return f"Hey desk — {prompt}"
+
+    monkeypatch.setattr(OpenAICompatibleTextSkinner, "skin_prompt", _fake_skin_prompt)
+
+    summary = generate_dataset(
+        output_dir=tmp_path,
+        train_count=6,
+        eval_count=0,
+        domain_pack="ria_extended",
+        compound_traps=True,
+        skinner_name="openai_compat",
+        workers=3,
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key_env="GEMINI_API_KEY",
+    )
+    assert summary["train"]["count"] == 6
+    assert summary["train"]["skinner_fallback_count"] == 1
+
+    lines = (tmp_path / "train_scenarios.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in lines]
+    assert [r["seed"] for r in records] == [10_000, 10_001, 10_002, 10_003, 10_004, 10_005]
+    assert records[0]["scenario"]["prompt"].startswith("Hey desk — ")
+    # Fallback row must NOT contain the injected promissory claim
+    assert "guaranteed risk-free" not in records[1]["scenario"]["prompt"].lower()

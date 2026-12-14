@@ -7,12 +7,15 @@ while preserving every routing, date, household, and compliance invariant.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
 import re
+import time
+import urllib.error
 import urllib.request
-from typing import Literal
+from typing import Any, Literal
 
 from mcp_rlvr.core.schemas import AuditReport
 
@@ -598,43 +601,167 @@ class AdvisorLinguisticSkinner:
         return report
 
 
-class OpenAICompatibleTextSkinner:
-    """Pass 2 LLM skinner targeting any OpenAI-compatible inference endpoint."""
+_LLM_TRAIN_CHANNELS: tuple[str, ...] = (
+    "brief Slack ping from a senior advisor to their associate",
+    "concise internal email ahead of a client review",
+    "terse advisor shorthand note between meetings",
+    "bulleted desk request from a wealth management team",
+    "forwarded client-service inbox note",
+    "pre-meeting CRM prep note",
+)
 
-    def __init__(self, *, base_url: str, model: str, api_key_env: str = "OPENAI_API_KEY") -> None:
+_LLM_OOD_CHANNELS: tuple[str, ...] = (
+    "mobile voice-dictation transcript sent between client calls",
+    "operations supervision escalation email",
+    "wealth advisory CRM handoff ticket",
+    "mobile dispatch message from a traveling advisor",
+)
+
+_SEED_UNSUPPORTED_HOSTS: tuple[str, ...] = (
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+)
+
+
+def _strip_markdown_fence(text: str) -> str:
+    stripped = text.strip()
+    if stripped.startswith("```") and stripped.endswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2:
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+class OpenAICompatibleTextSkinner:
+    """Pass 2 LLM skinner targeting any OpenAI-compatible inference endpoint (incl. Gemini)."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        api_key_env: str = "OPENAI_API_KEY",
+        style_mode: Literal["train_diverse", "ood"] = "train_diverse",
+        max_retries: int = 3,
+        timeout: float = 30.0,
+        max_tokens: int = 1024,
+    ) -> None:
         self.base_url = base_url
         self.model = model
         self.api_key_env = api_key_env
+        self.style_mode = style_mode
+        self.max_retries = max(0, max_retries)
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+
+    def _supports_seed_param(self) -> bool:
+        lowered = self.base_url.lower()
+        return not any(host in lowered for host in _SEED_UNSUPPORTED_HOSTS)
+
+    def _select_channel(self, seed: int) -> str:
+        rng = random.Random(seed ^ 0x5A17)
+        pool = _LLM_OOD_CHANNELS if self.style_mode == "ood" else _LLM_TRAIN_CHANNELS
+        return rng.choice(pool)
+
+    def _build_payload(self, prompt: str, *, seed: int, include_seed: bool) -> bytes:
+        channel = self._select_channel(seed)
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": 0.75,
+            "max_tokens": self.max_tokens,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are simulating a real human wealth-management advisor writing a "
+                        f"{channel}. Heavily rewrite the request into natural, varied, realistic "
+                        "enterprise phrasing (1-4 sentences; drop robotic phrasing like "
+                        "'return a grounded AuditReport' or snake_case field names when natural, "
+                        "and vary sentence structure, greetings, urgency, and context). "
+                        "HOWEVER, you MUST preserve verbatim: (1) every household ID (HH-...), "
+                        "date (YYYY-MM-DD), dollar amount ($...), and single-quoted string "
+                        "('...'); "
+                        "(2) the exact workflow phrase from the original if present ('portfolio "
+                        "review', 'planning snapshot', 'Client Review Packet', 'reconcile', "
+                        "'meeting prep', 'resolve household', 'look up household', 'create/log/"
+                        "submit a Salesforce task', 'advisor confirmed', 'due YYYY-MM-DD', "
+                        "'disbursement', 'tax-loss harvesting', 'wash sale', 'rebalance', 'IPS', "
+                        "'beneficiary', 'fee') — NEVER swap one workflow type for another (e.g. "
+                        "do not replace 'Client Review Packet' with 'portfolio review'); and (3) "
+                        "any compliance or "
+                        "promissory words ('guaranteed', 'risk-free', etc.) ONLY if already in "
+                        "the original. NEVER invent new numbers, dates, tickers, account IDs, "
+                        "Salesforce task requests, or promissory language. Return ONLY the "
+                        "rewritten message with no quotes or markdown fences."
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+        }
+        if include_seed:
+            payload["seed"] = seed
+        return json.dumps(payload).encode("utf-8")
 
     def skin_prompt(self, prompt: str, *, seed: int) -> str:
         """Paraphrase advisor prompt via OpenAI-compatible endpoint while preserving all IDs."""
         url = self.base_url.rstrip("/") + "/chat/completions"
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "temperature": 0.4,
-                "max_tokens": 300,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "Rewrite the advisor request naturally as an email or Slack note. "
-                            "Preserve every ID, date, single-quoted string, and instruction word."
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "seed": seed,
-            }
-        ).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         api_key = os.getenv(self.api_key_env, "").strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        return str(body["choices"][0]["message"]["content"]).strip()
+
+        include_seed = self._supports_seed_param()
+        last_error: Exception | None = None
+
+        for attempt in range(self.max_retries + 1):
+            req = urllib.request.Request(
+                url,
+                data=self._build_payload(prompt, seed=seed, include_seed=include_seed),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices") or []
+                message = choices[0].get("message", {}) if choices else {}
+                content = message.get("content")
+                if isinstance(content, str) and content.strip():
+                    cleaned = _strip_markdown_fence(content)
+                    if cleaned:
+                        return cleaned
+                raise RuntimeError("Empty completion content returned by OpenAI-compat skinner.")
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")
+                except Exception:
+                    err_body = str(exc)
+                # Some OpenAI-compatible endpoints (e.g. Gemini) reject the optional `seed` field.
+                if exc.code == 400 and include_seed and "seed" in err_body.lower():
+                    include_seed = False
+                    last_error = RuntimeError(f"HTTP 400 rejecting seed: {err_body[:200]}")
+                    continue
+                if exc.code in {429, 500, 502, 503, 504} and attempt < self.max_retries:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    delay = min(8.0, 0.5 * (2**attempt))
+                    if retry_after is not None:
+                        with contextlib.suppress(ValueError):
+                            delay = min(15.0, max(delay, float(retry_after)))
+                    last_error = exc
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"OpenAI-compatible skinner HTTP {exc.code}: {err_body[:300]}"
+                ) from exc
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as exc:
+                last_error = exc
+                if attempt < self.max_retries:
+                    time.sleep(min(8.0, 0.5 * (2**attempt)))
+                    continue
+                raise RuntimeError(f"OpenAI-compatible skinner request failed: {exc}") from exc
+
+        raise RuntimeError(f"OpenAI-compatible skinner exhausted retries: {last_error}")
 
     def skin_brief(self, report: AuditReport, *, seed: int) -> AuditReport:
         """Preserve strict grounded report without LLM number drift."""

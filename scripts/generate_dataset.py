@@ -11,7 +11,7 @@ import argparse
 import json
 import shutil
 import tempfile
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -136,6 +136,7 @@ def _make_skinner(
     skinner: TextSkinner | None = None,
     llm_base_url: str = "",
     llm_model: str = "",
+    llm_api_key_env: str = "OPENAI_API_KEY",
 ) -> TextSkinner:
     if skinner is not None:
         return skinner
@@ -144,8 +145,51 @@ def _make_skinner(
     if skinner_name == "openai_compat":
         if not llm_base_url or not llm_model:
             raise ValueError("--llm-base-url and --llm-model are required for openai_compat.")
-        return OpenAICompatibleTextSkinner(base_url=llm_base_url, model=llm_model)
+        return OpenAICompatibleTextSkinner(
+            base_url=llm_base_url,
+            model=llm_model,
+            api_key_env=llm_api_key_env,
+            style_mode=style_mode,
+        )
     return NoOpTextSkinner()
+
+
+def _verify_pass2_prompt(
+    *,
+    base_scenario: ScenarioSpec,
+    skinned_prompt: str,
+    oracle: OracleSolution,
+    tool_call_format: Literal["auto", "xml", "granite"],
+    include_tool_thoughts: bool,
+    env: MCPDataPrepEnv,
+) -> ScenarioSpec:
+    """Verify Pass-2 prompt invariance against the deterministic oracle and reward == 1.0."""
+    skinned_scenario = base_scenario.model_copy(update={"prompt": skinned_prompt})
+    if skinned_prompt == base_scenario.prompt:
+        return skinned_scenario
+
+    _, _ = env.reset(skinned_scenario)
+    if (
+        env.oracle.expected_status != oracle.expected_status
+        or env.oracle.expected_finding_codes != oracle.expected_finding_codes
+    ):
+        raise RuntimeError(
+            f"Pass 2 skinner mutated oracle routing labels on seed={base_scenario.seed}"
+        )
+    done2 = False
+    reward2 = 0.0
+    for turn_action in oracle_action_turns(
+        env.oracle,
+        tool_call_format=tool_call_format,
+        include_tool_thoughts=include_tool_thoughts,
+    ):
+        _, reward2, done2, _ = env.step(turn_action)
+    if not done2 or reward2 != 1.0:
+        raise RuntimeError(
+            f"Pass 2 skinned oracle verification failed for seed={base_scenario.seed}: "
+            f"reward={reward2}"
+        )
+    return skinned_scenario
 
 
 def _build_record_for_seed(
@@ -159,7 +203,8 @@ def _build_record_for_seed(
     ood_mode: bool,
     active_skinner: TextSkinner,
     env: MCPDataPrepEnv,
-) -> tuple[str, str, str]:
+    style_mode: Literal["train_diverse", "ood"] = "train_diverse",
+) -> tuple[str, str, str, bool]:
     bundle = build_world(
         seed,
         domain_pack=domain_pack,
@@ -177,49 +222,74 @@ def _build_record_for_seed(
         include_tool_thoughts=include_tool_thoughts,
     )
 
-    skinned_prompt = active_skinner.skin_prompt(base_scenario.prompt, seed=seed)
-    messages: list[dict[str, str]] = format_chat_prompt(
-        skinned_prompt,
-        domain_pack=domain_pack,
-        tool_call_format=tool_call_format,
-    )
-
-    # Pass 1: self-verify exact 1.0 score and capture multi-turn SFT messages
+    # Pass 1: self-verify exact 1.0 score and capture multi-turn assistant/tool messages
+    pass1_tail_messages: list[dict[str, str]] = []
     done = False
     reward = 0.0
     for turn_action in turns:
-        messages.append({"role": "assistant", "content": turn_action})
+        pass1_tail_messages.append({"role": "assistant", "content": turn_action})
         obs, reward, done, _ = env.step(turn_action)
         if not done:
             tool_text = format_tool_response(obs.get("tool_results", []))
-            messages.append({"role": "tool", "content": tool_text})
+            pass1_tail_messages.append({"role": "tool", "content": tool_text})
 
     if not done or reward != 1.0:
         raise RuntimeError(
             f"Pass 1 oracle verification failed for seed={seed}: done={done}, reward={reward}"
         )
 
-    # Pass 2: text skinning + invariance verification when prompt changed
-    skinned_scenario = base_scenario.model_copy(update={"prompt": skinned_prompt})
-    if skinned_prompt != base_scenario.prompt:
-        _, _ = env.reset(skinned_scenario)
-        if (
-            env.oracle.expected_status != oracle.expected_status
-            or env.oracle.expected_finding_codes != oracle.expected_finding_codes
-        ):
-            raise RuntimeError(f"Pass 2 skinner mutated oracle routing labels on seed={seed}")
-        done2 = False
-        reward2 = 0.0
-        for turn_action in oracle_action_turns(
-            env.oracle,
+    # Pass 2: text skinning + invariance verification (safe fallback for stochastic LLM skinners)
+    used_fallback = False
+    is_llm_skinner = isinstance(active_skinner, _OpenAICompatibleTextSkinnerImpl)
+    if is_llm_skinner:
+        skinned_scenario: ScenarioSpec | None = None
+        for attempt_seed in (seed, seed + 1_000_000):
+            try:
+                candidate_prompt = active_skinner.skin_prompt(
+                    base_scenario.prompt, seed=attempt_seed
+                )
+                skinned_scenario = _verify_pass2_prompt(
+                    base_scenario=base_scenario,
+                    skinned_prompt=candidate_prompt,
+                    oracle=oracle,
+                    tool_call_format=tool_call_format,
+                    include_tool_thoughts=include_tool_thoughts,
+                    env=env,
+                )
+                break
+            except Exception:
+                continue
+        if skinned_scenario is None:
+            fallback_skinner = AdvisorLinguisticSkinner(style_mode=style_mode)
+            fallback_prompt = fallback_skinner.skin_prompt(base_scenario.prompt, seed=seed)
+            skinned_scenario = _verify_pass2_prompt(
+                base_scenario=base_scenario,
+                skinned_prompt=fallback_prompt,
+                oracle=oracle,
+                tool_call_format=tool_call_format,
+                include_tool_thoughts=include_tool_thoughts,
+                env=env,
+            )
+            used_fallback = True
+    else:
+        skinned_prompt = active_skinner.skin_prompt(base_scenario.prompt, seed=seed)
+        skinned_scenario = _verify_pass2_prompt(
+            base_scenario=base_scenario,
+            skinned_prompt=skinned_prompt,
+            oracle=oracle,
             tool_call_format=tool_call_format,
             include_tool_thoughts=include_tool_thoughts,
-        ):
-            _, reward2, done2, _ = env.step(turn_action)
-        if not done2 or reward2 != 1.0:
-            raise RuntimeError(
-                f"Pass 2 skinned oracle verification failed for seed={seed}: reward={reward2}"
-            )
+            env=env,
+        )
+
+    messages: list[dict[str, str]] = (
+        format_chat_prompt(
+            skinned_scenario.prompt,
+            domain_pack=domain_pack,
+            tool_call_format=tool_call_format,
+        )
+        + pass1_tail_messages
+    )
 
     skinned_report = active_skinner.skin_brief(oracle.reference_report, seed=seed)
     if (
@@ -242,12 +312,13 @@ def _build_record_for_seed(
         json.dumps(record.model_dump(mode="json")),
         oracle.expected_status.value,
         skinned_scenario.category.value,
+        used_fallback,
     )
 
 
 def _generate_chunk_worker(
     args: tuple[Any, ...],
-) -> tuple[str, dict[str, int], dict[str, int]]:
+) -> tuple[str, dict[str, int], dict[str, int], int]:
     (
         split,
         seeds,
@@ -261,21 +332,24 @@ def _generate_chunk_worker(
         style_mode,
         llm_base_url,
         llm_model,
+        llm_api_key_env,
     ) = args
     active_skinner = _make_skinner(
         skinner_name,
         style_mode=style_mode,
         llm_base_url=llm_base_url,
         llm_model=llm_model,
+        llm_api_key_env=llm_api_key_env,
     )
     status_counts: dict[str, int] = {}
     category_counts: dict[str, int] = {}
+    fallback_count = 0
     part_path = Path(part_path_str)
     env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
     try:
         with part_path.open("w", encoding="utf-8", newline="\n") as fh:
             for seed in seeds:
-                line_json, st, cat = _build_record_for_seed(
+                line_json, st, cat, used_fallback = _build_record_for_seed(
                     seed,
                     split=split,
                     domain_pack=domain_pack,
@@ -285,11 +359,55 @@ def _generate_chunk_worker(
                     ood_mode=ood_mode,
                     active_skinner=active_skinner,
                     env=env,
+                    style_mode=style_mode,
                 )
                 fh.write(line_json + "\n")
                 status_counts[st] = status_counts.get(st, 0) + 1
                 category_counts[cat] = category_counts.get(cat, 0) + 1
-        return part_path_str, status_counts, category_counts
+                if used_fallback:
+                    fallback_count += 1
+        return part_path_str, status_counts, category_counts, fallback_count
+    finally:
+        env.close()
+
+
+def _generate_threaded_chunk(
+    *,
+    split: str,
+    seeds: list[int],
+    domain_pack: Literal["core_8", "ria_extended"],
+    tool_call_format: Literal["auto", "xml", "granite"],
+    include_tool_thoughts: bool,
+    compound_traps: bool,
+    ood_mode: bool,
+    active_skinner: TextSkinner,
+    style_mode: Literal["train_diverse", "ood"],
+) -> tuple[list[str], dict[str, int], dict[str, int], int]:
+    lines: list[str] = []
+    status_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    fallback_count = 0
+    env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
+    try:
+        for seed in seeds:
+            line_json, st, cat, used_fallback = _build_record_for_seed(
+                seed,
+                split=split,
+                domain_pack=domain_pack,
+                tool_call_format=tool_call_format,
+                include_tool_thoughts=include_tool_thoughts,
+                compound_traps=compound_traps,
+                ood_mode=ood_mode,
+                active_skinner=active_skinner,
+                env=env,
+                style_mode=style_mode,
+            )
+            lines.append(line_json)
+            status_counts[st] = status_counts.get(st, 0) + 1
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+            if used_fallback:
+                fallback_count += 1
+        return lines, status_counts, category_counts, fallback_count
     finally:
         env.close()
 
@@ -311,10 +429,12 @@ def _generate_split(
     style_mode: Literal["train_diverse", "ood"] = "train_diverse",
     llm_base_url: str = "",
     llm_model: str = "",
+    llm_api_key_env: str = "OPENAI_API_KEY",
 ) -> dict[str, Any]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     status_counts: dict[str, int] = {}
     category_counts: dict[str, int] = {}
+    fallback_count = 0
     seeds = [start_seed + offset for offset in range(count)]
 
     if workers > 1 and count >= 20 and type(skinner) in {NoOpTextSkinner, AdvisorLinguisticSkinner}:
@@ -338,25 +458,57 @@ def _generate_split(
                     style_mode,
                     llm_base_url,
                     llm_model,
+                    llm_api_key_env,
                 )
                 for chunk_idx, chunk in enumerate(chunks)
             ]
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 chunk_results = list(pool.map(_generate_chunk_worker, tasks))
             with output_path.open("wb") as out_fh:
-                for part_path_str, part_statuses, part_categories in chunk_results:
+                for part_path_str, part_statuses, part_categories, part_fb in chunk_results:
                     with Path(part_path_str).open("rb") as part_fh:
                         shutil.copyfileobj(part_fh, out_fh)
                     for st, cnt in part_statuses.items():
                         status_counts[st] = status_counts.get(st, 0) + cnt
                     for cat, cnt in part_categories.items():
                         category_counts[cat] = category_counts.get(cat, 0) + cnt
+                    fallback_count += part_fb
+    elif workers > 1 and count >= 2 and isinstance(skinner, _OpenAICompatibleTextSkinnerImpl):
+        effective_workers = min(workers, count)
+        chunk_size = max(1, (count + effective_workers - 1) // effective_workers)
+        chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
+        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
+            futures = [
+                pool.submit(
+                    _generate_threaded_chunk,
+                    split=split,
+                    seeds=chunk,
+                    domain_pack=domain_pack,
+                    tool_call_format=tool_call_format,
+                    include_tool_thoughts=include_tool_thoughts,
+                    compound_traps=compound_traps,
+                    ood_mode=ood_mode,
+                    active_skinner=skinner,
+                    style_mode=style_mode,
+                )
+                for chunk in chunks
+            ]
+            with output_path.open("w", encoding="utf-8", newline="\n") as fh:
+                for fut in futures:
+                    chunk_lines, part_statuses, part_categories, part_fb = fut.result()
+                    for line_json in chunk_lines:
+                        fh.write(line_json + "\n")
+                    for st, cnt in part_statuses.items():
+                        status_counts[st] = status_counts.get(st, 0) + cnt
+                    for cat, cnt in part_categories.items():
+                        category_counts[cat] = category_counts.get(cat, 0) + cnt
+                    fallback_count += part_fb
     else:
         env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
         try:
             with output_path.open("w", encoding="utf-8", newline="\n") as fh:
                 for seed in seeds:
-                    line_json, st, cat = _build_record_for_seed(
+                    line_json, st, cat, used_fallback = _build_record_for_seed(
                         seed,
                         split=split,
                         domain_pack=domain_pack,
@@ -366,10 +518,13 @@ def _generate_split(
                         ood_mode=ood_mode,
                         active_skinner=skinner,
                         env=env,
+                        style_mode=style_mode,
                     )
                     fh.write(line_json + "\n")
                     status_counts[st] = status_counts.get(st, 0) + 1
                     category_counts[cat] = category_counts.get(cat, 0) + 1
+                    if used_fallback:
+                        fallback_count += 1
         finally:
             env.close()
 
@@ -380,6 +535,7 @@ def _generate_split(
         "output_path": str(output_path),
         "status_counts": status_counts,
         "category_counts": category_counts,
+        "skinner_fallback_count": fallback_count,
     }
 
 
@@ -401,6 +557,7 @@ def generate_dataset(
     workers: int = 1,
     llm_base_url: str = "",
     llm_model: str = "",
+    llm_api_key_env: str = "OPENAI_API_KEY",
 ) -> dict[str, Any]:
     """Generate stratified, strictly disjoint train, ID eval, and optional OOD eval JSONL files."""
     validate_seed_partitions(
@@ -417,6 +574,7 @@ def generate_dataset(
         skinner=skinner,
         llm_base_url=llm_base_url,
         llm_model=llm_model,
+        llm_api_key_env=llm_api_key_env,
     )
     train_summary = _generate_split(
         split="train",
@@ -434,6 +592,7 @@ def generate_dataset(
         style_mode="train_diverse",
         llm_base_url=llm_base_url,
         llm_model=llm_model,
+        llm_api_key_env=llm_api_key_env,
     )
     eval_summary = _generate_split(
         split="eval",
@@ -451,6 +610,7 @@ def generate_dataset(
         style_mode="train_diverse",
         llm_base_url=llm_base_url,
         llm_model=llm_model,
+        llm_api_key_env=llm_api_key_env,
     )
     result: dict[str, Any] = {
         "train": train_summary,
@@ -468,6 +628,7 @@ def generate_dataset(
             skinner=skinner,
             llm_base_url=llm_base_url,
             llm_model=llm_model,
+            llm_api_key_env=llm_api_key_env,
         )
         result["eval_ood"] = _generate_split(
             split="eval_ood",
@@ -485,6 +646,7 @@ def generate_dataset(
             style_mode="ood",
             llm_base_url=llm_base_url,
             llm_model=llm_model,
+            llm_api_key_env=llm_api_key_env,
         )
     return result
 
@@ -512,6 +674,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--llm-base-url", type=str, default="")
     parser.add_argument("--llm-model", type=str, default="")
+    parser.add_argument("--llm-api-key-env", type=str, default="OPENAI_API_KEY")
     return parser.parse_args(argv)
 
 
@@ -534,6 +697,7 @@ def main(argv: list[str] | None = None) -> None:
         workers=args.workers,
         llm_base_url=args.llm_base_url,
         llm_model=args.llm_model,
+        llm_api_key_env=args.llm_api_key_env,
     )
     print(json.dumps(summary, indent=2))
 
