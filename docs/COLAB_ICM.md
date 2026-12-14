@@ -80,7 +80,7 @@ Storage budget guidance:
 | :--- | :--- | :--- |
 | `401` / `403` on `colab` CLI | Expired token or missing OAuth/ADC scopes | Re-authenticate (`colab whoami` to inspect; for ADC, re-mint with `openid`, `cloud-platform`, `userinfo.email`, and `colaboratory` scopes). Do not run `colab auth` to fix CLI auth. |
 | `400` on `colab new --gpu H100` | Account tier or temporary H100 quota unavailable | Fall back to `--gpu A100` / `--gpu L4` / `--gpu T4` or retry later. Never pass an unrecognized GPU label. |
-| `404` / "Session not found" | Colab backend pruned the VM | Run `colab sessions` to clear stale state, provision a fresh named session, re-mount durable storage, and resume with `--resume-from-checkpoint latest`. |
+| `404` / "Session not found" | Colab backend pruned the VM (or idle-reaped after ~30–40 min because long jobs ran via detached SSH/`nohup` while the Jupyter kernel sat `IDLE`) | Run `colab sessions` to clear stale state, provision a fresh named session, re-mount Drive, launch via **`colab exec --timeout 0 -f <runner.py>`** (keeping the Jupyter kernel `BUSY`), and resume with `--resume-from-checkpoint latest`. |
 | Wedged kernel or OOM hang | GPU OOM or stuck subprocess | Run `colab restart-kernel -s <name>` (or `colab stop -s <name>` if not resuming immediately). |
 | Local edit needed mid-workflow | Code fix required before next run | **Stop the VM first** (`colab stop -s <name>`), edit and test locally, then re-provision. |
 | `PermissionError: [WinError 5]` on `settings.json.lock` / `sessions.json.lock` | Earlier elevated (Administrator) `colab` run created owner-only `0o600` lock files under `~/.config/colab-cli` | From an elevated PowerShell prompt, run `Remove-Item -Force "$HOME\.config\colab-cli\*.lock"`, then re-verify `colab sessions` and `colab usage` from your normal shell. |
@@ -114,7 +114,7 @@ Only report completion once `colab sessions` confirms the runtime is stopped and
 
 **Pre-flight verification & Phase B smoke status (verified on Colab `G4`, `NVIDIA RTX PRO 6000 Blackwell`, `94.97 GB` VRAM):**
 - **Pre-flight fixes verified:** schema/enum-complete system prompt, exact on-policy multi-turn GRPO token prefixes, chunked no-grad forward-pass logprobs (no ~13 GB fp32 `scores` VRAM spike), tag-preserving decode, `trl>=0.27` + `env_mask` startup guard, automatic `beta=0.0` KL guard on unmerged PEFT SFT adapters (preventing TRL `disable_adapter()` from pulling back toward the pre-SFT base model), GRPO `domain_pack` mismatch guard, monotonic Stage 1 (`-1.0`) < Stage 2 (`-0.5`) rewards, expanded RIA acronym allowlist, core-sentence paraphrasing in `AdvisorLinguisticSkinner`, part-file multi-worker dataset generation, eval stderr progress telemetry, and SFT `--tool-call-format` re-rendering.
-- **Phase B live GPU smoke verified:** `uv sync --extra train` (`torch 2.15.0+cu132`, `transformers 5.27.1`, `trl 1.20.0`, `peft 0.22.0`), live Granite 4.2 `<|fim_pad|>` + `ensure_assistant_generation_tags=True` (`20/20` assistant-only SFT labels), 20-row SFT (`28.3s`), 2×4 GRPO (`87.8s`, `frac_reward_zero_std=0`), and 3-row low-effort `s0` eval (`18.3s/row`). Always launch long runs via `colab ssh` (not `colab exec`, which enforces a 30s silence timeout).
+- **Phase B live GPU smoke verified:** `uv sync --extra train` (`torch 2.15.0+cu132`, `transformers 5.27.1`, `trl 1.20.0`, `peft 0.22.0`), live Granite 4.2 `<|fim_pad|>` + `ensure_assistant_generation_tags=True` (`20/20` assistant-only SFT labels), 20-row SFT (`28.3s`), 2×4 GRPO (`87.8s`, `frac_reward_zero_std=0`), and 3-row low-effort `s0` eval (`18.3s/row`). **Kernel-keepalive rule:** Always launch multi-hour runs inside the Jupyter kernel via `colab exec -s <name> --timeout 0 -f <runner.py>` (with periodic heartbeats) — never detach long jobs solely via SSH `nohup`/`setsid` while leaving the Jupyter kernel `IDLE`, or Colab's idle reaper will terminate the VM after ~35 min even at high GPU utilization.
 - **Recommended Stage 1 datasets:** `data/train_scenarios.jsonl` (`3,000` rows, seeds `10000..12999`), `data/eval_scenarios.jsonl` (`300` rows, seeds `1000..1299`), and `data/eval_ood_scenarios.jsonl` (`300` rows, seeds `3000..3299`, 2027 OOD dates/styles) — `core_8`, `--compound-traps --skinner advisor_diverse`, zero seed overlap, zero PII hits, Granite `<function=...>` + intermediate `<think>`.
 
 ### Phase A — Pre-Flight & Repo Packaging (Local, 0 CU)
@@ -151,46 +151,34 @@ Goal: validate live `ibm-granite/granite-4.2-8b` download, `trl>=0.27` `env_mask
    ```
 
 ### Phase C — Stage 1 Full Baseline (`core_8`, 3,000 Train / 300 ID Eval / 300 OOD Eval, ~38–48 `G4` hrs)
-Launch on `--gpu G4` (96 GB Blackwell) or `--gpu H100` (80 GB) via `colab ssh`:
+Launch on `--gpu G4` (96 GB Blackwell) or `--gpu H100` (80 GB) **inside the Jupyter kernel via `colab exec -s ria-g4-s1 --timeout 0 -f <relay.py>`** (so the kernel stays `BUSY` and Colab's idle reaper never terminates the VM):
 
 1. Provision named session and mount durable Google Drive (human terminal step, ~5s):
    ```powershell
    colab new -s ria-g4-s1 --gpu G4
    colab drivemount -s ria-g4-s1
    ```
-2. Clone code into fast local `/content/mcp-rlvr`, sync `train_scenarios.jsonl`, `eval_scenarios.jsonl`, and `eval_ood_scenarios.jsonl` to `/content/drive/MyDrive/mcp-rlvr/data/`, and stamp commit SHA into Drive output directories:
+2. Clone code into fast local `/content/mcp-rlvr`, copy `/content/drive/MyDrive/mcp-rlvr/data/*.jsonl` to fast local `/content/data/`, and stamp commit SHA into Drive output directories:
    ```bash
-   mkdir -p /content/drive/MyDrive/mcp-rlvr/{data,evals,outputs/s1-granite-sft,outputs/s1-granite-grpo}
+   mkdir -p /content/drive/MyDrive/mcp-rlvr/{data,evals,logs,outputs/s1-granite-sft,outputs/s1-granite-grpo}
    git -C /content/mcp-rlvr rev-parse HEAD > /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft/commit.txt
    git -C /content/mcp-rlvr rev-parse HEAD > /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-grpo/commit.txt
    ```
-3. **Zero-shot baseline eval (300 rows, `--reasoning-effort low --max-new-tokens 1024`, ~1.5 hrs):**
-   ```bash
-   uv run python scripts/eval.py \
-     --backend hf-local \
-     --model ibm-granite/granite-4.2-8b \
-     --eval-jsonl /content/drive/MyDrive/mcp-rlvr/data/eval_scenarios.jsonl \
-     --domain-pack core_8 \
-     --reasoning-effort low \
-     --max-new-tokens 1024 \
-     --failure-dump-jsonl /content/drive/MyDrive/mcp-rlvr/evals/s0_failures.jsonl \
-     --out-json /content/drive/MyDrive/mcp-rlvr/evals/s0_base_eval.json
-   ```
-4. **SFT warmup (2 epochs, LoRA `r=32`, LR `1e-4`, cosine, 50-step Drive checkpoints, ~1.7 hrs):**
+3. **SFT warmup first (2 epochs, LoRA `r=32`, LR `1e-4`, cosine, 50-step Drive checkpoints, ~1.7 hrs):** land durable SFT checkpoints onto Drive within ~15 min of starting:
    ```bash
    uv run python scripts/train_sft.py \
      --model-name ibm-granite/granite-4.2-8b \
      --training-mode lora \
      --domain-pack core_8 \
      --tool-call-format granite \
-     --train-jsonl /content/drive/MyDrive/mcp-rlvr/data/train_scenarios.jsonl \
+     --train-jsonl /content/data/train_scenarios.jsonl \
      --output-dir /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft \
      --save-steps 50 \
-     --max-wall-time-hours 22.0 \
+     --max-wall-time-hours 21.5 \
      --resume-from-checkpoint latest
    ```
-5. **Post-SFT checkpoint eval (`s1_sft_eval.json`):** run `eval.py --model /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft --reasoning-effort low --max-new-tokens 1024` to verify SFT lifted Stage 1/Stage 2 rates before starting GRPO.
-6. **Multi-turn GRPO RLVR (`G=8`, DAPO clip-higher + `--beta 0.0`, `--reasoning-effort low --rollout-max-new-tokens 1024`, 50-step Drive checkpoints, 22h wind-down relay, ~35–45 hrs):**
+4. **Post-SFT checkpoint eval (`s1_sft_eval.json`, ~1.5 hrs):** run `eval.py --model /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft --reasoning-effort low --max-new-tokens 1024` to verify SFT lifted Stage 1/Stage 2 rates before starting GRPO.
+5. **Multi-turn GRPO RLVR (`G=8`, DAPO clip-higher + `--beta 0.0`, `--reasoning-effort low --rollout-max-new-tokens 1024`, 50-step Drive checkpoints, 21.5h total VM wind-down relay, ~35–45 hrs):**
    ```bash
    uv run python scripts/train_grpo.py \
      --model-name /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-sft \
@@ -204,15 +192,15 @@ Launch on `--gpu G4` (96 GB Blackwell) or `--gpu H100` (80 GB) via `colab ssh`:
      --per-device-train-batch-size 2 \
      --gradient-accumulation-steps 4 \
      --rollout-batch-size 8 \
-     --train-jsonl /content/drive/MyDrive/mcp-rlvr/data/train_scenarios.jsonl \
+     --train-jsonl /content/data/train_scenarios.jsonl \
      --output-dir /content/drive/MyDrive/mcp-rlvr/outputs/s1-granite-grpo \
      --save-steps 50 \
-     --max-wall-time-hours 22.0 \
+     --max-wall-time-hours <remaining_hours> \
      --resume-from-checkpoint latest
    ```
-   *(On 96 GB `G4`, `G=8, bs=2, ga=4, rollout_batch_size=8` completes 1 full epoch in ~2 × 22h Drive relays with `frac_reward_zero_std=0` verified in Phase B; resume Relay 2 with the exact same command.)*
-7. **Post-GRPO diagnostic eval (ID + 2027 OOD):** run `eval.py` against both `eval_scenarios.jsonl` (`s1_grpo_eval.json`) and `eval_ood_scenarios.jsonl` (`s1_grpo_ood_eval.json`) with `--reasoning-effort low --max-new-tokens 1024`.
-8. **Mandatory Teardown Gate:** Confirm all checkpoints & eval JSONs are flushed on Drive, then stop and verify:
+   *(On 96 GB `G4`, `G=8, bs=2, ga=4, rollout_batch_size=8` completes 1 full epoch in ~2 × 21.5h Drive relays with `frac_reward_zero_std=0` verified in Phase B; resume Relay 2 with the exact same command.)*
+6. **Baseline `s0` + Post-GRPO diagnostic evals (ID + 2027 OOD):** run `eval.py --reasoning-effort low --max-new-tokens 1024` for `s0_base_eval.json`, `s1_grpo_eval.json`, and `s1_grpo_ood_eval.json` into `/content/drive/MyDrive/mcp-rlvr/evals/`.
+7. **Mandatory Teardown Gate:** Confirm all checkpoints & eval JSONs are flushed on Drive, then stop and verify:
    ```powershell
    colab stop -s ria-g4-s1
    colab sessions
