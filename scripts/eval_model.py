@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+import time
 import urllib.request
 from datetime import date, timedelta
 from pathlib import Path
@@ -217,9 +219,12 @@ def evaluate_scenarios(
     }
     code_stats: dict[str, dict[str, int]] = {}
     failure_records: list[dict[str, Any]] = []
+    t_eval_start = time.monotonic()
+    total_scenarios = len(scenarios)
+    progress_every = 10 if backend in {"hf-local", "openai-compat"} else 0
 
     try:
-        for sc in scenarios:
+        for row_idx, sc in enumerate(scenarios, start=1):
             env.reset(sc)
             oracle = env.oracle
             last_obs: dict[str, Any] = {}
@@ -374,6 +379,23 @@ def evaluate_scenarios(
                         "failure_reasons": list(ver.get("failure_reasons", [])),
                         "tool_calls": [tc["tool_name"] for tc in traj.get("tool_calls", [])],
                     }
+                )
+            if progress_every and (row_idx % progress_every == 0 or row_idx == total_scenarios):
+                elapsed_s = round(time.monotonic() - t_eval_start, 2)
+                print(
+                    json.dumps(
+                        {
+                            "event": "eval_progress",
+                            "done": row_idx,
+                            "total": total_scenarios,
+                            "elapsed_sec": elapsed_s,
+                            "sec_per_row": round(elapsed_s / row_idx, 2),
+                            "mean_reward_so_far": round(mean(rewards), 4),
+                            "stage1_pass_rate_so_far": round(s1_passes / row_idx, 4),
+                        }
+                    ),
+                    file=sys.stderr,
+                    flush=True,
                 )
     finally:
         env.close()

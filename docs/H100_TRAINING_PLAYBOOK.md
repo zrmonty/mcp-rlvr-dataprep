@@ -7,9 +7,9 @@ Every long GPU run defaults to saving rolling step checkpoints every 50 optimize
 ## Colab Lifecycle & Idle-Shutdown Policy
 
 Follow [COLAB_ICM.md](COLAB_ICM.md) on every Colab session:
-- Always name sessions (`colab new -s <name> --gpu H100`), write checkpoints to durable Google Drive storage (`/content/drive/MyDrive/mcp-rlvr/outputs/...`), and pass `--max-wall-time-hours 22.0` so training saves a final checkpoint and winds down cleanly 2 hours before Colab's 24-hour runtime cutoff.
+- Always name sessions (`colab new -s <name> --gpu G4` or `--gpu H100`), write checkpoints to durable Google Drive storage (`/content/drive/MyDrive/mcp-rlvr/outputs/...`), and pass `--max-wall-time-hours 22.0` so training saves a final checkpoint and winds down cleanly 2 hours before Colab's 24-hour runtime cutoff.
 - **Always stop the VM immediately** when a stage finishes, fails, winds down, or pauses (`colab stop -s <name>`) and verify zero lingering runtimes with `colab sessions`.
-- **Granite 4.2 8B defaults:** `transformers>=4.57.1`, `temperature=1.0`, `top_p=0.95`, `rollout_max_new_tokens=2048`, automatic `<|fim_pad|>` EOS-loss protection, `--reasoning-effort full|low`, and `--no-unsloth` fallback to native `GraniteForCausalLM` + PEFT.
+- **Granite 4.2 8B defaults:** `transformers>=4.57.1`, `temperature=1.0`, `top_p=0.95`, `--reasoning-effort low --rollout-max-new-tokens 1024` (verified in Phase B on 96 GB Blackwell `G4` for fast rollouts with `0%` clipping), automatic `<|fim_pad|>` EOS-loss protection, and `--no-unsloth` fallback to native `GraniteForCausalLM` + PEFT.
 
 ---
 
@@ -30,13 +30,17 @@ uv run python scripts/train_sft.py `
   --output-dir outputs/s1-granite-sft `
   --save-steps 50
 
-# 3. Multi-turn batched GRPO RLVR (rollout_batch_size=8 with real token logprobs, DAPO beta=0.0 on SFT LoRA)
+# 3. Multi-turn batched GRPO RLVR (G=8, rollout_batch_size=8, DAPO beta=0.0, low-effort 1024 tok cap)
 uv run python scripts/train_grpo.py `
   --model-name outputs/s1-granite-sft `
   --training-mode lora `
   --domain-pack core_8 `
   --beta 0.0 `
-  --num-generations 16 `
+  --reasoning-effort low `
+  --rollout-max-new-tokens 1024 `
+  --num-generations 8 `
+  --per-device-train-batch-size 2 `
+  --gradient-accumulation-steps 4 `
   --rollout-batch-size 8 `
   --train-jsonl data/train_scenarios.jsonl `
   --output-dir outputs/s1-granite-grpo `
@@ -49,6 +53,8 @@ uv run python scripts/eval_model.py `
   --adapter-path outputs/s1-granite-grpo `
   --eval-jsonl data/eval_scenarios.jsonl `
   --domain-pack core_8 `
+  --reasoning-effort low `
+  --max-new-tokens 1024 `
   --failure-dump-jsonl outputs/s1_failures.jsonl `
   --out-json outputs/s1_eval.json
 ```

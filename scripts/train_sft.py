@@ -328,12 +328,14 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
     extra_cols = [c for c in dataset.column_names if c != "messages"]
     if extra_cols:
         dataset = dataset.remove_columns(extra_cols)
+    domain_pack = config.domain_pack
+    tool_call_format = config.tool_call_format
     dataset = dataset.map(
         lambda row: {
             "messages": reformat_sft_messages(
                 row["messages"],
-                domain_pack=config.domain_pack,
-                tool_call_format=config.tool_call_format,
+                domain_pack=domain_pack,
+                tool_call_format=tool_call_format,
             )
         }
     )
