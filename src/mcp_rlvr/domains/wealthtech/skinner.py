@@ -12,6 +12,7 @@ import json
 import os
 import random
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -653,6 +654,19 @@ class OpenAICompatibleTextSkinner:
         self.max_retries = max(0, max_retries)
         self.timeout = timeout
         self.max_tokens = max_tokens
+        self._usage_lock = threading.Lock()
+        self._requests = 0
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
+
+    def usage_snapshot(self) -> dict[str, int]:
+        """Return cumulative API request and token counts observed by this skinner."""
+        with self._usage_lock:
+            return {
+                "requests": self._requests,
+                "prompt_tokens": self._prompt_tokens,
+                "completion_tokens": self._completion_tokens,
+            }
 
     def _supports_seed_param(self) -> bool:
         lowered = self.base_url.lower()
@@ -723,6 +737,11 @@ class OpenAICompatibleTextSkinner:
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
+                usage = body.get("usage") or {}
+                with self._usage_lock:
+                    self._requests += 1
+                    self._prompt_tokens += int(usage.get("prompt_tokens") or 0)
+                    self._completion_tokens += int(usage.get("completion_tokens") or 0)
                 choices = body.get("choices") or []
                 message = choices[0].get("message", {}) if choices else {}
                 content = message.get("content")

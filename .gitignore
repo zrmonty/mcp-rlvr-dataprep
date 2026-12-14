@@ -12,3 +12,4 @@ eval_failures.jsonl
 outputs/
 .coverage
 htmlcov/
+data/**/*.jsonl

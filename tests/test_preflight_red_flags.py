@@ -511,3 +511,89 @@ def test_generate_dataset_openai_compat_threaded_and_pass2_fallback(
     assert records[0]["scenario"]["prompt"].startswith("Hey desk — ")
     # Fallback row must NOT contain the injected promissory claim
     assert "guaranteed risk-free" not in records[1]["scenario"]["prompt"].lower()
+
+
+def test_generate_dataset_resume_truncates_partial_line_and_skips_completed_seeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify --resume repairs a trailing partial JSONL line and only calls LLM for new seeds."""
+    called_seeds: list[int] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
+        del timeout
+        payload = json.loads(req.data.decode("utf-8"))
+        user_prompt = str(payload["messages"][-1]["content"])
+        return _FakeHTTPResponse(
+            {
+                "choices": [{"message": {"content": f"Desk note: {user_prompt}"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+            }
+        )
+
+    orig_skin = OpenAICompatibleTextSkinner.skin_prompt
+
+    def _tracking_skin(self: OpenAICompatibleTextSkinner, prompt: str, *, seed: int) -> str:
+        called_seeds.append(seed)
+        return orig_skin(self, prompt, seed=seed)
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+    monkeypatch.setattr(OpenAICompatibleTextSkinner, "skin_prompt", _tracking_skin)
+
+    # First generate 3 rows
+    sum1 = generate_dataset(
+        output_dir=tmp_path,
+        train_count=3,
+        eval_count=0,
+        domain_pack="ria_extended",
+        compound_traps=True,
+        skinner_name="openai_compat",
+        workers=2,
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key_env="GEMINI_API_KEY",
+    )
+    assert sum1["train"]["llm_usage"] == {
+        "requests": 3,
+        "prompt_tokens": 360,
+        "completion_tokens": 135,
+    }
+    assert sorted(called_seeds) == [10_000, 10_001, 10_002]
+
+    # Simulate an abrupt mid-line crash by appending half a JSON line
+    train_path = tmp_path / "train_scenarios.jsonl"
+    with train_path.open("ab") as fh:
+        fh.write(b'{"seed": 10003, "split": "trai')
+
+    # Resume up to 6 rows — only seeds 10003..10005 should hit the LLM
+    called_seeds.clear()
+    sum2 = generate_dataset(
+        output_dir=tmp_path,
+        train_count=6,
+        eval_count=0,
+        domain_pack="ria_extended",
+        compound_traps=True,
+        skinner_name="openai_compat",
+        workers=2,
+        llm_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key_env="GEMINI_API_KEY",
+        resume=True,
+    )
+    assert sum2["train"]["resumed_count"] == 3
+    assert sum2["train"]["count"] == 6
+    assert sum2["train"]["llm_usage"]["requests"] == 3
+    assert sorted(called_seeds) == [10_003, 10_004, 10_005]
+
+    rows = [json.loads(line) for line in train_path.read_text(encoding="utf-8").splitlines()]
+    assert [r["seed"] for r in rows] == [10_000, 10_001, 10_002, 10_003, 10_004, 10_005]
+
+    # Resuming with mismatched domain_pack must raise ValueError
+    with pytest.raises(ValueError, match="Domain pack mismatch"):
+        generate_dataset(
+            output_dir=tmp_path,
+            train_count=6,
+            eval_count=0,
+            domain_pack="core_8",
+            skinner_name="noop",
+            resume=True,
+        )

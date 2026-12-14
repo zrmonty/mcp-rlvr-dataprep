@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sys
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -412,6 +414,82 @@ def _generate_threaded_chunk(
         env.close()
 
 
+def _inspect_existing_prefix(
+    output_path: Path,
+    *,
+    expected_seeds: list[int],
+    split: str,
+    domain_pack: Literal["core_8", "ria_extended"],
+) -> tuple[int, dict[str, int], dict[str, int]]:
+    """Validate and optionally truncate a trailing partial line for deterministic resume."""
+    if not output_path.exists():
+        return 0, {}, {}
+
+    raw_bytes = output_path.read_bytes()
+    if not raw_bytes:
+        return 0, {}, {}
+
+    status_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    valid_end_offset = 0
+    seen_count = 0
+    truncated = False
+
+    offset = 0
+    lines = raw_bytes.splitlines(keepends=True)
+    for idx, raw_line in enumerate(lines):
+        if not raw_line.strip():
+            offset += len(raw_line)
+            continue
+        is_last = idx == len(lines) - 1
+        try:
+            obj = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if is_last:
+                truncated = True
+                break
+            raise ValueError(
+                f"Corrupt JSONL line {idx + 1} in {output_path} during --resume"
+            ) from exc
+
+        if seen_count >= len(expected_seeds):
+            raise ValueError(
+                f"Existing file {output_path} already has more rows than requested "
+                f"({len(expected_seeds)})."
+            )
+        rec_seed = obj.get("seed")
+        if rec_seed != expected_seeds[seen_count]:
+            raise ValueError(
+                f"Seed mismatch at row {seen_count} of {output_path}: "
+                f"found {rec_seed}, expected {expected_seeds[seen_count]}."
+            )
+        if obj.get("split") != split:
+            raise ValueError(
+                f"Split mismatch in {output_path}: found {obj.get('split')!r}, expected {split!r}."
+            )
+        rec_pack = (obj.get("scenario") or {}).get("domain_pack")
+        if rec_pack != domain_pack:
+            raise ValueError(
+                f"Domain pack mismatch in {output_path}: "
+                f"found {rec_pack!r}, expected {domain_pack!r}."
+            )
+        st = str((obj.get("oracle") or {}).get("expected_status", ""))
+        cat = str((obj.get("scenario") or {}).get("category", ""))
+        if st:
+            status_counts[st] = status_counts.get(st, 0) + 1
+        if cat:
+            category_counts[cat] = category_counts.get(cat, 0) + 1
+        seen_count += 1
+        offset += len(raw_line)
+        valid_end_offset = offset
+
+    if truncated or valid_end_offset != len(raw_bytes):
+        with output_path.open("r+b") as fh:
+            fh.truncate(valid_end_offset)
+
+    return seen_count, status_counts, category_counts
+
+
 def _generate_split(
     *,
     split: str,
@@ -430,16 +508,53 @@ def _generate_split(
     llm_base_url: str = "",
     llm_model: str = "",
     llm_api_key_env: str = "OPENAI_API_KEY",
+    resume: bool = False,
 ) -> dict[str, Any]:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     status_counts: dict[str, int] = {}
     category_counts: dict[str, int] = {}
     fallback_count = 0
+    resumed_count = 0
     seeds = [start_seed + offset for offset in range(count)]
 
-    if workers > 1 and count >= 20 and type(skinner) in {NoOpTextSkinner, AdvisorLinguisticSkinner}:
-        chunk_size = max(1, (count + workers - 1) // workers)
-        chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
+    if resume and count == 0:
+        return {
+            "split": split,
+            "count": 0,
+            "resumed_count": 0,
+            "seed_range": None,
+            "output_path": str(output_path),
+            "status_counts": status_counts,
+            "category_counts": category_counts,
+            "skinner_fallback_count": 0,
+        }
+
+    remaining_seeds = seeds
+    if resume:
+        resumed_count, status_counts, category_counts = _inspect_existing_prefix(
+            output_path,
+            expected_seeds=seeds,
+            split=split,
+            domain_pack=domain_pack,
+        )
+        remaining_seeds = seeds[resumed_count:]
+
+    usage_before = (
+        skinner.usage_snapshot() if isinstance(skinner, _OpenAICompatibleTextSkinnerImpl) else None
+    )
+
+    if not remaining_seeds:
+        if not output_path.exists():
+            output_path.write_text("", encoding="utf-8", newline="\n")
+    elif (
+        workers > 1
+        and len(remaining_seeds) >= 20
+        and type(skinner) in {NoOpTextSkinner, AdvisorLinguisticSkinner}
+    ):
+        chunk_size = max(1, (len(remaining_seeds) + workers - 1) // workers)
+        chunks = [
+            remaining_seeds[i : i + chunk_size] for i in range(0, len(remaining_seeds), chunk_size)
+        ]
         with tempfile.TemporaryDirectory(
             dir=output_path.parent, prefix=f".{output_path.stem}_parts_"
         ) as tmp_dir:
@@ -464,7 +579,8 @@ def _generate_split(
             ]
             with ProcessPoolExecutor(max_workers=workers) as pool:
                 chunk_results = list(pool.map(_generate_chunk_worker, tasks))
-            with output_path.open("wb") as out_fh:
+            write_mode = "ab" if resumed_count > 0 else "wb"
+            with output_path.open(write_mode) as out_fh:
                 for part_path_str, part_statuses, part_categories, part_fb in chunk_results:
                     with Path(part_path_str).open("rb") as part_fh:
                         shutil.copyfileobj(part_fh, out_fh)
@@ -473,27 +589,43 @@ def _generate_split(
                     for cat, cnt in part_categories.items():
                         category_counts[cat] = category_counts.get(cat, 0) + cnt
                     fallback_count += part_fb
-    elif workers > 1 and count >= 2 and isinstance(skinner, _OpenAICompatibleTextSkinnerImpl):
-        effective_workers = min(workers, count)
-        chunk_size = max(1, (count + effective_workers - 1) // effective_workers)
-        chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
-        with ThreadPoolExecutor(max_workers=effective_workers) as pool:
-            futures = [
-                pool.submit(
-                    _generate_threaded_chunk,
-                    split=split,
-                    seeds=chunk,
-                    domain_pack=domain_pack,
-                    tool_call_format=tool_call_format,
-                    include_tool_thoughts=include_tool_thoughts,
-                    compound_traps=compound_traps,
-                    ood_mode=ood_mode,
-                    active_skinner=skinner,
-                    style_mode=style_mode,
-                )
-                for chunk in chunks
-            ]
-            with output_path.open("w", encoding="utf-8", newline="\n") as fh:
+    elif (
+        workers > 1
+        and len(remaining_seeds) >= 2
+        and isinstance(skinner, _OpenAICompatibleTextSkinnerImpl)
+    ):
+        # Process in bounded waves so long LLM runs flush deterministically to disk for --resume.
+        effective_workers = min(workers, len(remaining_seeds))
+        wave_size = min(256, max(effective_workers * 8, 32))
+        write_mode = "a" if resumed_count > 0 else "w"
+        t0 = time.monotonic()
+        generated_so_far = 0
+        with (
+            ThreadPoolExecutor(max_workers=effective_workers) as pool,
+            output_path.open(write_mode, encoding="utf-8", newline="\n") as fh,
+        ):
+            for wave_start in range(0, len(remaining_seeds), wave_size):
+                wave_seeds = remaining_seeds[wave_start : wave_start + wave_size]
+                w_workers = min(effective_workers, len(wave_seeds))
+                chunk_size = max(1, (len(wave_seeds) + w_workers - 1) // w_workers)
+                chunks = [
+                    wave_seeds[i : i + chunk_size] for i in range(0, len(wave_seeds), chunk_size)
+                ]
+                futures = [
+                    pool.submit(
+                        _generate_threaded_chunk,
+                        split=split,
+                        seeds=chunk,
+                        domain_pack=domain_pack,
+                        tool_call_format=tool_call_format,
+                        include_tool_thoughts=include_tool_thoughts,
+                        compound_traps=compound_traps,
+                        ood_mode=ood_mode,
+                        active_skinner=skinner,
+                        style_mode=style_mode,
+                    )
+                    for chunk in chunks
+                ]
                 for fut in futures:
                     chunk_lines, part_statuses, part_categories, part_fb = fut.result()
                     for line_json in chunk_lines:
@@ -503,11 +635,29 @@ def _generate_split(
                     for cat, cnt in part_categories.items():
                         category_counts[cat] = category_counts.get(cat, 0) + cnt
                     fallback_count += part_fb
+                    generated_so_far += len(chunk_lines)
+                fh.flush()
+                elapsed = max(0.001, time.monotonic() - t0)
+                rate = generated_so_far / elapsed
+                done_total = resumed_count + generated_so_far
+                remaining_n = count - done_total
+                progress = {
+                    "event": "generate_progress",
+                    "split": split,
+                    "done": done_total,
+                    "total": count,
+                    "generated_this_run": generated_so_far,
+                    "rows_per_sec": round(rate, 2),
+                    "eta_sec": round(remaining_n / rate, 1) if rate > 0 else None,
+                    "fallbacks": fallback_count,
+                }
+                print(json.dumps(progress), file=sys.stderr, flush=True)
     else:
         env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
+        write_mode = "a" if resumed_count > 0 else "w"
         try:
-            with output_path.open("w", encoding="utf-8", newline="\n") as fh:
-                for seed in seeds:
+            with output_path.open(write_mode, encoding="utf-8", newline="\n") as fh:
+                for seed in remaining_seeds:
                     line_json, st, cat, used_fallback = _build_record_for_seed(
                         seed,
                         split=split,
@@ -528,15 +678,20 @@ def _generate_split(
         finally:
             env.close()
 
-    return {
+    summary: dict[str, Any] = {
         "split": split,
         "count": count,
+        "resumed_count": resumed_count,
         "seed_range": [start_seed, start_seed + count - 1] if count > 0 else None,
         "output_path": str(output_path),
         "status_counts": status_counts,
         "category_counts": category_counts,
         "skinner_fallback_count": fallback_count,
     }
+    if usage_before is not None and isinstance(skinner, _OpenAICompatibleTextSkinnerImpl):
+        usage_after = skinner.usage_snapshot()
+        summary["llm_usage"] = {key: usage_after[key] - usage_before[key] for key in usage_after}
+    return summary
 
 
 def generate_dataset(
@@ -558,6 +713,7 @@ def generate_dataset(
     llm_base_url: str = "",
     llm_model: str = "",
     llm_api_key_env: str = "OPENAI_API_KEY",
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Generate stratified, strictly disjoint train, ID eval, and optional OOD eval JSONL files."""
     validate_seed_partitions(
@@ -593,6 +749,7 @@ def generate_dataset(
         llm_base_url=llm_base_url,
         llm_model=llm_model,
         llm_api_key_env=llm_api_key_env,
+        resume=resume,
     )
     eval_summary = _generate_split(
         split="eval",
@@ -611,6 +768,7 @@ def generate_dataset(
         llm_base_url=llm_base_url,
         llm_model=llm_model,
         llm_api_key_env=llm_api_key_env,
+        resume=resume,
     )
     result: dict[str, Any] = {
         "train": train_summary,
@@ -647,6 +805,7 @@ def generate_dataset(
             llm_base_url=llm_base_url,
             llm_model=llm_model,
             llm_api_key_env=llm_api_key_env,
+            resume=resume,
         )
     return result
 
@@ -675,6 +834,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--llm-base-url", type=str, default="")
     parser.add_argument("--llm-model", type=str, default="")
     parser.add_argument("--llm-api-key-env", type=str, default="OPENAI_API_KEY")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume appending from a verified existing JSONL prefix instead of overwriting.",
+    )
     return parser.parse_args(argv)
 
 
@@ -698,6 +862,7 @@ def main(argv: list[str] | None = None) -> None:
         llm_base_url=args.llm_base_url,
         llm_model=args.llm_model,
         llm_api_key_env=args.llm_api_key_env,
+        resume=args.resume,
     )
     print(json.dumps(summary, indent=2))
 
