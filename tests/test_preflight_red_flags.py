@@ -597,3 +597,14 @@ def test_generate_dataset_resume_truncates_partial_line_and_skips_completed_seed
             skinner_name="noop",
             resume=True,
         )
+
+
+def test_ria_extended_compound_traps_no_duplicate_tax_lot_ids() -> None:
+    """Verify compound trap overlay never inserts duplicate TLOT-...-904 rows in SQLite."""
+    for seed in range(10_000, 10_200):
+        bundle = build_world(seed, domain_pack="ria_extended", compound_traps=True)
+        try:
+            sol = solve_world(bundle)
+            assert sol.expected_status is not None
+        finally:
+            bundle.close()

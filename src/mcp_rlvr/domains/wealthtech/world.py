@@ -923,7 +923,9 @@ def build_world(
                 )
             if "WASH_SALE_RISK_DETECTED" not in trap_tags:
                 trap_tags.append("WASH_SALE_RISK_DETECTED")
-            if comp_rng.random() < 0.75:
+            if comp_rng.random() < 0.75 and not any(
+                lot["lot_id"] == f"TLOT-{seed:05d}-904" for lot in lots
+            ):
                 lots.append(
                     {
                         "lot_id": f"TLOT-{seed:05d}-904",
