@@ -151,6 +151,8 @@ def _build_record_for_seed(
     *,
     split: str,
     domain_pack: Literal["core_8", "ria_extended"],
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
+    include_tool_thoughts: bool = True,
     compound_traps: bool,
     ood_mode: bool,
     active_skinner: TextSkinner,
@@ -167,10 +169,18 @@ def _build_record_for_seed(
 
     _, _ = env.reset(base_scenario)
     oracle = env.oracle
-    turns = oracle_action_turns(oracle)
+    turns = oracle_action_turns(
+        oracle,
+        tool_call_format=tool_call_format,
+        include_tool_thoughts=include_tool_thoughts,
+    )
 
     skinned_prompt = active_skinner.skin_prompt(base_scenario.prompt, seed=seed)
-    messages: list[dict[str, str]] = format_chat_prompt(skinned_prompt, domain_pack=domain_pack)
+    messages: list[dict[str, str]] = format_chat_prompt(
+        skinned_prompt,
+        domain_pack=domain_pack,
+        tool_call_format=tool_call_format,
+    )
 
     # Pass 1: self-verify exact 1.0 score and capture multi-turn SFT messages
     done = False
@@ -198,7 +208,11 @@ def _build_record_for_seed(
             raise RuntimeError(f"Pass 2 skinner mutated oracle routing labels on seed={seed}")
         done2 = False
         reward2 = 0.0
-        for turn_action in oracle_action_turns(env.oracle):
+        for turn_action in oracle_action_turns(
+            env.oracle,
+            tool_call_format=tool_call_format,
+            include_tool_thoughts=include_tool_thoughts,
+        ):
             _, reward2, done2, _ = env.step(turn_action)
         if not done2 or reward2 != 1.0:
             raise RuntimeError(
@@ -234,6 +248,8 @@ def _generate_chunk_worker(args: tuple[Any, ...]) -> list[tuple[str, str, str]]:
         split,
         seeds,
         domain_pack,
+        tool_call_format,
+        include_tool_thoughts,
         compound_traps,
         ood_mode,
         skinner_name,
@@ -254,6 +270,8 @@ def _generate_chunk_worker(args: tuple[Any, ...]) -> list[tuple[str, str, str]]:
                 seed,
                 split=split,
                 domain_pack=domain_pack,
+                tool_call_format=tool_call_format,
+                include_tool_thoughts=include_tool_thoughts,
                 compound_traps=compound_traps,
                 ood_mode=ood_mode,
                 active_skinner=active_skinner,
@@ -273,6 +291,8 @@ def _generate_split(
     skinner: TextSkinner,
     output_path: Path,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
+    include_tool_thoughts: bool = True,
     compound_traps: bool = False,
     ood_mode: bool = False,
     workers: int = 1,
@@ -294,6 +314,8 @@ def _generate_split(
                 split,
                 chunk,
                 domain_pack,
+                tool_call_format,
+                include_tool_thoughts,
                 compound_traps,
                 ood_mode,
                 skinner_name,
@@ -321,6 +343,8 @@ def _generate_split(
                         seed,
                         split=split,
                         domain_pack=domain_pack,
+                        tool_call_format=tool_call_format,
+                        include_tool_thoughts=include_tool_thoughts,
                         compound_traps=compound_traps,
                         ood_mode=ood_mode,
                         active_skinner=skinner,
@@ -352,6 +376,8 @@ def generate_dataset(
     eval_start_seed: int = ID_EVAL_SEED_RANGE[0],
     ood_start_seed: int = OOD_EVAL_SEED_RANGE[0],
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
+    include_tool_thoughts: bool = True,
     compound_traps: bool = False,
     skinner: TextSkinner | None = None,
     skinner_name: Literal["noop", "advisor_diverse", "openai_compat"] = "noop",
@@ -382,6 +408,8 @@ def generate_dataset(
         skinner=active_skinner,
         output_path=output_dir / "train_scenarios.jsonl",
         domain_pack=domain_pack,
+        tool_call_format=tool_call_format,
+        include_tool_thoughts=include_tool_thoughts,
         compound_traps=compound_traps,
         ood_mode=False,
         workers=workers,
@@ -397,6 +425,8 @@ def generate_dataset(
         skinner=active_skinner,
         output_path=output_dir / "eval_scenarios.jsonl",
         domain_pack=domain_pack,
+        tool_call_format=tool_call_format,
+        include_tool_thoughts=include_tool_thoughts,
         compound_traps=compound_traps,
         ood_mode=False,
         workers=workers,
@@ -405,7 +435,12 @@ def generate_dataset(
         llm_base_url=llm_base_url,
         llm_model=llm_model,
     )
-    result: dict[str, Any] = {"train": train_summary, "eval": eval_summary}
+    result: dict[str, Any] = {
+        "train": train_summary,
+        "eval": eval_summary,
+        "tool_call_format": tool_call_format,
+        "include_tool_thoughts": include_tool_thoughts,
+    }
     if ood_count > 0:
         ood_skinner_name: Literal["noop", "advisor_diverse", "openai_compat"] = (
             "advisor_diverse" if skinner is None and skinner_name == "noop" else skinner_name
@@ -424,6 +459,8 @@ def generate_dataset(
             skinner=ood_skinner,
             output_path=output_dir / "eval_ood_scenarios.jsonl",
             domain_pack=domain_pack,
+            tool_call_format=tool_call_format,
+            include_tool_thoughts=include_tool_thoughts,
             compound_traps=True,
             ood_mode=True,
             workers=workers,
@@ -445,6 +482,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-start-seed", type=int, default=ID_EVAL_SEED_RANGE[0])
     parser.add_argument("--ood-start-seed", type=int, default=OOD_EVAL_SEED_RANGE[0])
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="granite")
+    parser.add_argument(
+        "--no-tool-thoughts",
+        action="store_true",
+        help="Omit intermediate <think> blocks on oracle tool-call turns.",
+    )
     parser.add_argument("--compound-traps", action="store_true")
     parser.add_argument(
         "--skinner", choices=["noop", "advisor_diverse", "openai_compat"], default="noop"
@@ -467,6 +510,8 @@ def main(argv: list[str] | None = None) -> None:
         eval_start_seed=args.eval_start_seed,
         ood_start_seed=args.ood_start_seed,
         domain_pack=args.domain_pack,
+        tool_call_format=args.tool_call_format,
+        include_tool_thoughts=not args.no_tool_thoughts,
         compound_traps=args.compound_traps,
         skinner_name=args.skinner,
         workers=args.workers,

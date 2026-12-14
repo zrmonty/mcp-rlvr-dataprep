@@ -46,7 +46,7 @@ class GRPOTrainingConfig(BaseModel):
     model_name: str = "ibm-granite/granite-4.2-8b"
     training_mode: Literal["lora", "full"] = "lora"
     domain_pack: Literal["core_8", "ria_extended"] = "core_8"
-    tool_call_format: Literal["auto", "xml", "granite"] = "auto"
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite"
     num_generations: int = Field(default=16, ge=2, le=64)
     max_turns: int = Field(default=6, ge=1, le=12)
     rollout_batch_size: int = Field(default=4, ge=1, le=128)
@@ -61,6 +61,13 @@ class GRPOTrainingConfig(BaseModel):
     per_device_train_batch_size: int = Field(default=2, ge=1)
     gradient_accumulation_steps: int = Field(default=8, ge=1)
     learning_rate: float = 5e-6
+    lr_scheduler_type: str = "cosine"
+    warmup_ratio: float = Field(default=0.03, ge=0.0, lt=1.0)
+    beta: float = Field(default=0.02, ge=0.0, le=1.0)
+    epsilon: float = Field(default=0.2, gt=0.0, le=1.0)
+    epsilon_high: float = Field(default=0.28, gt=0.0, le=1.0)
+    mask_truncated_completions: bool = True
+    max_grad_norm: float = Field(default=1.0, gt=0.0)
     optim: str | None = None
     num_train_epochs: int = 1
     bf16: bool = True
@@ -855,7 +862,10 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         smoke_seed = 20 if config.domain_pack == "ria_extended" else 0
         bundle = build_world(smoke_seed, domain_pack=config.domain_pack)
         try:
-            turns = oracle_action_turns(solve_world(bundle))
+            turns = oracle_action_turns(
+                solve_world(bundle),
+                tool_call_format=config.tool_call_format,
+            )
             smoke_scenario = bundle.scenario
         finally:
             bundle.close()
@@ -1017,6 +1027,12 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     grpo_kwargs: dict[str, Any] = {
         "output_dir": str(config.output_dir),
         "learning_rate": config.learning_rate,
+        "lr_scheduler_type": config.lr_scheduler_type,
+        "beta": config.beta,
+        "epsilon": config.epsilon,
+        "epsilon_high": config.epsilon_high,
+        "mask_truncated_completions": config.mask_truncated_completions,
+        "max_grad_norm": config.max_grad_norm,
         "per_device_train_batch_size": config.per_device_train_batch_size,
         "gradient_accumulation_steps": config.gradient_accumulation_steps,
         "num_generations": config.num_generations,
@@ -1040,7 +1056,7 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     if use_hf_gc:
         grpo_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
         grpo_kwargs["activation_checkpointing_kwargs"] = {"use_reentrant": False}
-    grpo_args = build_filtered_hf_config(GRPOConfig, grpo_kwargs)
+    grpo_args = build_filtered_hf_config(GRPOConfig, grpo_kwargs, warmup_ratio=config.warmup_ratio)
     wall_guard = (
         WallTimeGuard(config.max_wall_time_hours)
         if config.max_wall_time_hours is not None
@@ -1090,7 +1106,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b")
     parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
-    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="granite")
     parser.add_argument("--num-generations", type=int, default=16)
     parser.add_argument("--rollout-batch-size", type=int, default=4)
     parser.add_argument("--rollout-temperature", type=float, default=1.0)
@@ -1105,6 +1121,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--per-device-train-batch-size", type=int, default=2)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=8)
     parser.add_argument("--learning-rate", type=float, default=5e-6)
+    parser.add_argument("--lr-scheduler-type", type=str, default="cosine")
+    parser.add_argument("--warmup-ratio", type=float, default=0.03)
+    parser.add_argument("--beta", type=float, default=0.02)
+    parser.add_argument("--epsilon", type=float, default=0.2)
+    parser.add_argument("--epsilon-high", type=float, default=0.28)
+    parser.add_argument(
+        "--no-mask-truncated-completions",
+        action="store_true",
+        help="Disable masking of truncated completions (default: masked).",
+    )
+    parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--num-train-epochs", type=int, default=1)
     parser.add_argument("--optim", type=str, default=None)
     parser.add_argument("--train-jsonl", type=Path, default=Path("data/train_scenarios.jsonl"))
@@ -1167,6 +1194,13 @@ def main(argv: list[str] | None = None) -> None:
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
+        lr_scheduler_type=args.lr_scheduler_type,
+        warmup_ratio=args.warmup_ratio,
+        beta=args.beta,
+        epsilon=args.epsilon,
+        epsilon_high=args.epsilon_high,
+        mask_truncated_completions=not args.no_mask_truncated_completions,
+        max_grad_norm=args.max_grad_norm,
         num_train_epochs=args.num_train_epochs,
         optim=args.optim,
         train_jsonl=args.train_jsonl,

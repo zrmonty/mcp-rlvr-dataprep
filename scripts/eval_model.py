@@ -163,7 +163,7 @@ def evaluate_scenarios(
     api_key_env: str = "OPENAI_API_KEY",
     adapter_path: Path | None = None,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
-    tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
     max_new_tokens: int = 2048,
     temperature: float = 1.0,
     top_p: float = 0.95,
@@ -630,7 +630,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--adapter-path", type=Path, default=None)
     parser.add_argument("--api-key-env", type=str, default="OPENAI_API_KEY")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
-    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="granite")
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--top-p", type=float, default=0.95)

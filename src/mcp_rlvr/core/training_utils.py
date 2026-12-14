@@ -389,6 +389,17 @@ def inference_mode_for_generation(model: Any) -> Iterator[None]:
             train_fn(bool(was_training))
 
 
+def resolve_sft_learning_rate(
+    requested_lr: float | None,
+    *,
+    training_mode: Literal["lora", "full"],
+) -> float:
+    """Resolve mode-aware SFT learning rate (1e-4 for LoRA, 2e-5 for full FT)."""
+    if requested_lr is not None:
+        return float(requested_lr)
+    return 1e-4 if training_mode == "lora" else 2e-5
+
+
 def resolve_runtime_optimizer(
     requested_optim: str | None,
     *,

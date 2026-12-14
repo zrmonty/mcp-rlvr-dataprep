@@ -30,11 +30,13 @@ from mcp_rlvr.core.training_utils import (
     resolve_latest_checkpoint_dir,
     resolve_model_device,
     resolve_runtime_optimizer,
+    resolve_sft_learning_rate,
     sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
 from scripts.eval_model import _parse_args as parse_eval_args
+from scripts.generate_dataset import generate_dataset
 from scripts.train_grpo import GRPOTrainingConfig, build_trl_rollout_func, load_scenario_pool
 from scripts.train_grpo import _parse_args as parse_grpo_args
 from scripts.train_sft import SFTWarmupConfig
@@ -234,10 +236,7 @@ def test_grpo_rollout_exact_chatml_prefix_delta_and_prefilled_think() -> None:
 
     assert len(turns) >= 2
     # Simulate Granite 4.2 prefilled <think>\n: model emits reasoning + </think> without <think>
-    expected_replies = [
-        *(f"Calling tool {idx}.\n</think>\n{t}" for idx, t in enumerate(turns[:-1])),
-        turns[-1].removeprefix("<think>\n"),
-    ]
+    expected_replies = [t.removeprefix("<think>\n") for t in turns]
 
     class _ChatMLByteTokenizer:
         pad_token_id = 0
@@ -1027,6 +1026,7 @@ def test_grpo_scenario_pool_round_robin_preserves_group_consistency(tmp_path: Pa
     rollout_fn = build_trl_rollout_func(
         tok,
         max_turns=6,
+        max_completion_length=16384,
         rollout_batch_size=4,
         domain_pack="core_8",
         scenario_pool=pool,
@@ -1068,3 +1068,92 @@ def test_sft_and_grpo_report_to_none_unsloth_import_order_and_rollout_batch_defa
         unsloth_pos = src.index("from unsloth import FastLanguageModel")
         trl_pos = src.index("from trl import")
         assert unsloth_pos < trl_pos, f"{script_name} must import unsloth before trl"
+
+
+def test_sft_mode_aware_lr_cosine_and_grpo_rlvr_stability_defaults() -> None:
+    """Verify mode-aware SFT LR/cosine and GRPO beta/DAPO clip-higher/truncation-mask defaults."""
+    assert resolve_sft_learning_rate(None, training_mode="lora") == 1e-4
+    assert resolve_sft_learning_rate(None, training_mode="full") == 2e-5
+    assert resolve_sft_learning_rate(5e-5, training_mode="lora") == 5e-5
+
+    sft_cfg = SFTWarmupConfig()
+    assert sft_cfg.learning_rate is None
+    assert sft_cfg.num_train_epochs == 2
+    assert sft_cfg.lr_scheduler_type == "cosine"
+    assert sft_cfg.tool_call_format == "granite"
+
+    grpo_cfg = GRPOTrainingConfig()
+    assert grpo_cfg.tool_call_format == "granite"
+    assert grpo_cfg.beta == 0.02
+    assert grpo_cfg.epsilon == 0.2
+    assert grpo_cfg.epsilon_high == 0.28
+    assert grpo_cfg.mask_truncated_completions is True
+    assert grpo_cfg.warmup_ratio == 0.03
+    assert grpo_cfg.lr_scheduler_type == "cosine"
+    assert grpo_cfg.max_grad_norm == 1.0
+
+    sft_ns = parse_sft_args(["--lr-scheduler-type", "linear", "--learning-rate", "1.5e-4"])
+    assert sft_ns.lr_scheduler_type == "linear"
+    assert sft_ns.learning_rate == 1.5e-4
+    assert sft_ns.tool_call_format == "granite"
+
+    grpo_ns = parse_grpo_args(
+        [
+            "--beta",
+            "0.04",
+            "--epsilon-high",
+            "0.3",
+            "--warmup-ratio",
+            "0.05",
+            "--no-mask-truncated-completions",
+        ]
+    )
+    assert grpo_ns.beta == 0.04
+    assert grpo_ns.epsilon_high == 0.3
+    assert grpo_ns.warmup_ratio == 0.05
+    assert grpo_ns.no_mask_truncated_completions is True
+    assert grpo_ns.tool_call_format == "granite"
+
+    assert parse_eval_args([]).tool_call_format == "granite"
+
+
+def test_oracle_granite_tool_format_and_intermediate_thoughts_round_trip(tmp_path: Path) -> None:
+    """Verify Granite 4.2 native tool calls + intermediate <think> score 1.0 in dataset gen."""
+    bundle = build_world(5, domain_pack="core_8")
+    try:
+        oracle = solve_world(bundle)
+    finally:
+        bundle.close()
+
+    granite_turns = oracle_action_turns(oracle)
+    assert len(granite_turns) >= 2
+    assert all(t.startswith("<think>\n") and "</think>\n" in t for t in granite_turns)
+    assert "<function=" in granite_turns[0]
+    assert "<parameter=" in granite_turns[0]
+
+    xml_plain = oracle_action_turns(oracle, tool_call_format="xml", include_tool_thoughts=False)
+    assert xml_plain[0].startswith("<tool_call>\n")
+    assert '"tool_name"' in xml_plain[0]
+
+    summary = generate_dataset(
+        output_dir=tmp_path,
+        train_count=6,
+        eval_count=3,
+        tool_call_format="granite",
+        include_tool_thoughts=True,
+    )
+    assert summary["tool_call_format"] == "granite"
+    assert summary["include_tool_thoughts"] is True
+    rows = [
+        json.loads(ln)
+        for ln in (tmp_path / "train_scenarios.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(rows) == 6
+    asst_msgs = [m["content"] for r in rows for m in r["messages"] if m["role"] == "assistant"]
+    assert asst_msgs
+    assert all("<think>\n" in c and "</think>\n" in c for c in asst_msgs)
+    tool_msgs = [c for c in asst_msgs if "<tool_call>" in c]
+    assert tool_msgs
+    assert all("<function=" in c for c in tool_msgs)
+    assert all('{"tool_name"' not in c for c in tool_msgs)

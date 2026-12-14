@@ -10,7 +10,7 @@ import json
 import re
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from mcp_rlvr.core.gateway_sim import GatewayMiddleware
 from mcp_rlvr.core.opa_policy import PrincipalContext
@@ -1077,14 +1077,58 @@ def _finalize_flag_or_pass(
     )
 
 
-def oracle_action_turns(solution: OracleSolution) -> list[str]:
+def _tool_turn_thought(call: ToolCall) -> str:
+    """Build a concise, deterministic, zero-PII 1-line reasoning step for an oracle tool call."""
+    target = call.arguments.get("household_id") or call.arguments.get("household_name")
+    if target:
+        return f"Retrieving authoritative {call.tool_name} records for {target}."
+    if "days_ahead" in call.arguments:
+        return (
+            f"Checking upcoming client meetings via {call.tool_name} "
+            f"(window={call.arguments['days_ahead']} days)."
+        )
+    return f"Retrieving authoritative records via {call.tool_name}."
+
+
+def format_tool_call_block(
+    call: ToolCall,
+    *,
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
+) -> str:
+    """Render a single ToolCall in Granite 4.2 native XML or JSON-in-XML format."""
+    if tool_call_format in {"granite", "auto"}:
+        lines = ["<tool_call>", f"<function={call.tool_name}>"]
+        for arg_name, arg_val in call.arguments.items():
+            if isinstance(arg_val, bool):
+                rendered = "true" if arg_val else "false"
+            elif isinstance(arg_val, (dict, list)):
+                rendered = json.dumps(arg_val, ensure_ascii=False)
+            else:
+                rendered = str(arg_val)
+            lines.append(f"<parameter={arg_name}>\n{rendered}\n</parameter>")
+        lines.append("</function>")
+        lines.append("</tool_call>")
+        return "\n".join(lines)
+    payload = json.dumps({"tool_name": call.tool_name, "arguments": call.arguments})
+    return f"<tool_call>\n{payload}\n</tool_call>"
+
+
+def oracle_action_turns(
+    solution: OracleSolution,
+    *,
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
+    include_tool_thoughts: bool = True,
+) -> list[str]:
     """Convert oracle reference tool calls into sequential turns (always <= 6 turns)."""
     if not solution.reference_tool_calls:
         return [solution.reference_response]
 
     turns: list[str] = []
     for call in solution.reference_tool_calls:
-        payload = json.dumps({"tool_name": call.tool_name, "arguments": call.arguments})
-        turns.append(f"<tool_call>\n{payload}\n</tool_call>")
+        call_block = format_tool_call_block(call, tool_call_format=tool_call_format)
+        if include_tool_thoughts:
+            turns.append(f"<think>\n{_tool_turn_thought(call)}\n</think>\n{call_block}")
+        else:
+            turns.append(call_block)
     turns.append(solution.reference_response)
     return turns

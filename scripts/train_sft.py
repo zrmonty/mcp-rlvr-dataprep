@@ -24,6 +24,7 @@ from mcp_rlvr.core.training_utils import (
     read_adapter_base_model,
     resolve_latest_checkpoint_dir,
     resolve_runtime_optimizer,
+    resolve_sft_learning_rate,
     sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
@@ -37,14 +38,15 @@ class SFTWarmupConfig(BaseModel):
     model_name: str = "ibm-granite/granite-4.2-8b"
     training_mode: Literal["lora", "full"] = "lora"
     domain_pack: Literal["core_8", "ria_extended"] = "core_8"
-    tool_call_format: Literal["auto", "xml", "granite"] = "auto"
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite"
     max_seq_length: int = 8192
     per_device_train_batch_size: int = Field(default=4, ge=1)
     gradient_accumulation_steps: int = Field(default=4, ge=1)
-    learning_rate: float = 2e-5
+    learning_rate: float | None = Field(default=None, gt=0.0)
     optim: str | None = None
-    num_train_epochs: int = 1
+    num_train_epochs: int = Field(default=2, ge=1)
     warmup_ratio: float = 0.05
+    lr_scheduler_type: str = "cosine"
     bf16: bool = True
     lora_r: int = 32
     lora_alpha: int = 64
@@ -91,7 +93,7 @@ def build_sample_sft_messages(
     seed: int = 0,
     *,
     domain_pack: Literal["core_8", "ria_extended"] = "core_8",
-    tool_call_format: Literal["auto", "xml", "granite"] = "auto",
+    tool_call_format: Literal["auto", "xml", "granite"] = "granite",
 ) -> list[dict[str, str]]:
     """Build one verified multi-turn SFT conversation for CPU smoke validation."""
     env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
@@ -102,7 +104,7 @@ def build_sample_sft_messages(
             domain_pack=domain_pack,
             tool_call_format=tool_call_format,
         )
-        for turn_action in oracle_action_turns(env.oracle):
+        for turn_action in oracle_action_turns(env.oracle, tool_call_format=tool_call_format):
             messages.append({"role": "assistant", "content": turn_action})
             obs, reward, done, _ = env.step(turn_action)
             if not done:
@@ -118,6 +120,9 @@ def build_sample_sft_messages(
 
 def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[str, Any]:
     """Validate configuration or execute Unsloth + TRL SFTTrainer warmup."""
+    resolved_lr = resolve_sft_learning_rate(
+        config.learning_rate, training_mode=config.training_mode
+    )
     if dry_run:
         resolved_optim = resolve_runtime_optimizer(
             config.optim, training_mode=config.training_mode, check_available=False
@@ -134,6 +139,7 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         return {
             "mode": "dry_run",
             "config": config.model_dump(mode="json"),
+            "resolved_learning_rate": resolved_lr,
             "resolved_optim": resolved_optim,
             "resolved_resume_checkpoint": resolved_resume,
             "sample_message_count": len(sample),
@@ -286,7 +292,8 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         "output_dir": str(config.output_dir),
         "per_device_train_batch_size": config.per_device_train_batch_size,
         "gradient_accumulation_steps": config.gradient_accumulation_steps,
-        "learning_rate": config.learning_rate,
+        "learning_rate": resolved_lr,
+        "lr_scheduler_type": config.lr_scheduler_type,
         "num_train_epochs": config.num_train_epochs,
         "bf16": config.bf16,
         "optim": resolved_optim,
@@ -341,11 +348,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model-name", type=str, default="ibm-granite/granite-4.2-8b")
     parser.add_argument("--training-mode", choices=["lora", "full"], default="lora")
     parser.add_argument("--domain-pack", choices=["core_8", "ria_extended"], default="core_8")
-    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="auto")
+    parser.add_argument("--tool-call-format", choices=["auto", "xml", "granite"], default="granite")
     parser.add_argument("--per-device-train-batch-size", type=int, default=4)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=4)
-    parser.add_argument("--learning-rate", type=float, default=2e-5)
-    parser.add_argument("--num-train-epochs", type=int, default=1)
+    parser.add_argument(
+        "--learning-rate",
+        type=float,
+        default=None,
+        help="Override LR (default: auto 1e-4 for LoRA, 2e-5 for full FT).",
+    )
+    parser.add_argument("--lr-scheduler-type", type=str, default="cosine")
+    parser.add_argument("--num-train-epochs", type=int, default=2)
     parser.add_argument("--optim", type=str, default=None)
     parser.add_argument("--train-jsonl", type=Path, default=Path("data/train_scenarios.jsonl"))
     parser.add_argument(
@@ -406,6 +419,7 @@ def main(argv: list[str] | None = None) -> None:
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         learning_rate=args.learning_rate,
+        lr_scheduler_type=args.lr_scheduler_type,
         num_train_epochs=args.num_train_epochs,
         optim=args.optim,
         train_jsonl=args.train_jsonl,
