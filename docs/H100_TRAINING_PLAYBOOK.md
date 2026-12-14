@@ -30,13 +30,14 @@ uv run python scripts/train_sft.py `
   --output-dir outputs/s1-granite-sft `
   --save-steps 50
 
-# 3. Multi-turn batched GRPO RLVR (rollout_batch_size=16 with real token logprobs)
+# 3. Multi-turn batched GRPO RLVR (rollout_batch_size=8 with real token logprobs, DAPO beta=0.0 on SFT LoRA)
 uv run python scripts/train_grpo.py `
   --model-name outputs/s1-granite-sft `
   --training-mode lora `
   --domain-pack core_8 `
+  --beta 0.0 `
   --num-generations 16 `
-  --rollout-batch-size 16 `
+  --rollout-batch-size 8 `
   --train-jsonl data/train_scenarios.jsonl `
   --output-dir outputs/s1-granite-grpo `
   --save-steps 50
@@ -82,8 +83,9 @@ uv run python scripts/train_sft.py `
 uv run python scripts/train_grpo.py `
   --model-name outputs/s2-granite-sft `
   --domain-pack core_8 `
+  --beta 0.0 `
   --num-generations 16 `
-  --rollout-batch-size 16 `
+  --rollout-batch-size 8 `
   --train-jsonl data/v2_compound_core8/train_scenarios.jsonl `
   --output-dir outputs/s2-granite-grpo `
   --save-steps 75 `
@@ -122,8 +124,9 @@ uv run python scripts/train_sft.py `
 uv run python scripts/train_grpo.py `
   --model-name outputs/s3-granite-ria-sft `
   --domain-pack ria_extended `
+  --beta 0.0 `
   --num-generations 16 `
-  --rollout-batch-size 16 `
+  --rollout-batch-size 8 `
   --train-jsonl data/v3_ria_extended/train_scenarios.jsonl `
   --output-dir outputs/s3-granite-ria-grpo `
   --save-steps 75 `

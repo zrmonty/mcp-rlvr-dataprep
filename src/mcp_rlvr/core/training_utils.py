@@ -122,6 +122,80 @@ def normalize_thinking_reply(reply: str) -> str:
     return reply
 
 
+_CHATML_FRAME_TOKENS: tuple[str, ...] = (
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|end_of_text|>",
+    "<|fim_pad|>",
+    "<|eot_id|>",
+)
+
+
+def decode_generation_preserving_tags(tokenizer: Any, token_ids: Any) -> str:
+    """Decode generated tokens without stripping XML/Granite tags marked as special tokens."""
+    if hasattr(token_ids, "tolist"):
+        ids = [int(t) for t in token_ids.tolist()]
+    else:
+        ids = [int(t) for t in token_ids]
+
+    drop_ids: set[int] = set()
+    for attr in ("eos_token_id", "pad_token_id", "bos_token_id"):
+        val = getattr(tokenizer, attr, None)
+        if isinstance(val, int):
+            drop_ids.add(val)
+        elif isinstance(val, (list, tuple, set)):
+            for item in val:
+                if isinstance(item, int):
+                    drop_ids.add(item)
+
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if callable(get_vocab):
+        vocab = get_vocab()
+        if isinstance(vocab, dict):
+            for tok_str in _CHATML_FRAME_TOKENS:
+                tok_id = vocab.get(tok_str)
+                if isinstance(tok_id, int):
+                    drop_ids.add(tok_id)
+
+    clean_ids = [t for t in ids if t not in drop_ids]
+    try:
+        decoded = str(tokenizer.decode(clean_ids, skip_special_tokens=False))
+    except TypeError:
+        decoded = str(tokenizer.decode(clean_ids))
+
+    for tok_str in _CHATML_FRAME_TOKENS:
+        if tok_str in decoded:
+            decoded = decoded.replace(tok_str, "")
+    return normalize_thinking_reply(decoded)
+
+
+def verify_trl_grpo_rollout_support(trainer_cls: type[Any]) -> None:
+    """Fail fast if the installed TRL GRPOTrainer lacks ``rollout_func`` or ``env_mask`` support."""
+    try:
+        params = inspect.signature(trainer_cls.__init__).parameters
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Unable to inspect {trainer_cls.__name__}.__init__ signature.") from exc
+
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "rollout_func" not in params and not has_var_kw:
+        raise RuntimeError(
+            f"{trainer_cls.__name__} does not accept `rollout_func`. "
+            "Upgrade TRL (`uv pip install 'trl>=0.27'`) before running multi-turn GRPO."
+        )
+
+    try:
+        src = inspect.getsource(trainer_cls)
+    except (OSError, TypeError):
+        return
+    if "env_mask" not in src and "tool_mask" not in src:
+        raise RuntimeError(
+            f"{trainer_cls.__name__} does not appear to consume `env_mask` from `rollout_func`. "
+            "Upgrade TRL (`uv pip install 'trl>=0.27'`) so tool-response tokens are masked out "
+            "of the GRPO policy loss."
+        )
+
+
 def prepare_messages_for_tokenizer(
     messages: list[dict[str, str]],
     tokenizer: Any,
@@ -234,6 +308,7 @@ def apply_chat_template_compat(
     add_generation_prompt: bool = True,
     return_tensors: str | None = None,
     reasoning_effort: Literal["full", "low"] = "full",
+    truncate_history_thinking: bool | None = None,
 ) -> Any:
     """Apply chat template with double-<tool_response> stripping and Granite 4.2 effort kwargs."""
     prepared = prepare_messages_for_tokenizer(messages, tokenizer)
@@ -253,6 +328,10 @@ def apply_chat_template_compat(
             kwargs["enable_thinking"] = True
         if "low_effort" in params or has_var_kw:
             kwargs["low_effort"] = reasoning_effort == "low"
+        if truncate_history_thinking is not None and (
+            "truncate_history_thinking" in params or has_var_kw
+        ):
+            kwargs["truncate_history_thinking"] = truncate_history_thinking
     except (TypeError, ValueError):
         pass
 

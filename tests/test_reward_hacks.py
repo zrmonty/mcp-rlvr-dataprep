@@ -218,7 +218,7 @@ def test_empty_evidence_dodging_and_pii_leak_penalties() -> None:
             ok=True,
         )
 
-        # 1. Empty findings=[] despite finding_codes=[RMD_...] -> Stage 1 fail (0.0)
+        # 1. Empty findings=[] despite finding_codes=[RMD_...] -> Stage 1 fail (-1.0)
         dodged_findings = oracle.reference_report.model_copy(update={"findings": []})
         res_dodge = verify_trajectory(
             Trajectory(
@@ -231,7 +231,7 @@ def test_empty_evidence_dodging_and_pii_leak_penalties() -> None:
             oracle,
         )
         assert res_dodge.stage1_schema_ok is False
-        assert res_dodge.total_reward == 0.0
+        assert res_dodge.total_reward == -1.0
 
         # 2. as_of_date=None despite successful read tool -> Stage 2a fail (-0.5)
         dodged_date = oracle.reference_report.model_copy(update={"as_of_date": None})
@@ -348,7 +348,7 @@ def test_stage1_stage2_and_duplicate_loop_penalties() -> None:
             oracle,
         )
         assert res_bad_json.stage1_schema_ok is False
-        assert res_bad_json.total_reward == 0.0
+        assert res_bad_json.total_reward == -1.0
 
         prov_out = ToolResult(
             tool_name="get_portfolio_summary",

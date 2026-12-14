@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from mcp_rlvr.core.env import MCPDataPrepEnv
-from mcp_rlvr.core.prompts import format_chat_prompt, format_tool_response
+from mcp_rlvr.core.prompts import build_system_prompt, format_chat_prompt, format_tool_response
 from mcp_rlvr.core.training_utils import (
     WallTimeGuard,
     build_filtered_hf_config,
@@ -27,7 +28,9 @@ from mcp_rlvr.core.training_utils import (
     resolve_sft_learning_rate,
     sync_model_pad_token_id,
 )
-from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns
+from mcp_rlvr.domains.wealthtech.oracle import format_tool_call_block, oracle_action_turns
+
+_THINK_BLOCK_RE = re.compile(r"(<think>.*?</think>)", re.DOTALL | re.IGNORECASE)
 
 
 class SFTWarmupConfig(BaseModel):
@@ -87,6 +90,40 @@ def resolve_resume_checkpoint(
         resume_from_checkpoint,
         must_exist=must_exist,
     )
+
+
+def reformat_sft_messages(
+    messages: list[dict[str, str]],
+    *,
+    domain_pack: Literal["core_8", "ria_extended"],
+    tool_call_format: Literal["auto", "xml", "granite"],
+) -> list[dict[str, str]]:
+    """Align SFT system prompt and assistant tool-call syntax with requested training flags."""
+    sys_prompt = build_system_prompt(domain_pack=domain_pack, tool_call_format=tool_call_format)
+    parser_env = MCPDataPrepEnv(max_turns=1, domain_pack=domain_pack)
+    updated: list[dict[str, str]] = []
+    for msg in messages:
+        role = msg.get("role", "")
+        content = str(msg.get("content", ""))
+        if role == "system":
+            updated.append({**msg, "content": sys_prompt})
+            continue
+        if role == "assistant" and "<tool_call>" in content and "<final_report>" not in content:
+            calls, parse_errors = parser_env._parse_tool_calls(content)
+            if calls and not parse_errors:
+                blocks = [
+                    format_tool_call_block(tc, tool_call_format=tool_call_format) for tc in calls
+                ]
+                think_match = _THINK_BLOCK_RE.search(content)
+                rendered = (
+                    f"{think_match.group(1)}\n" + "\n".join(blocks)
+                    if think_match is not None
+                    else "\n".join(blocks)
+                )
+                updated.append({**msg, "content": rendered})
+                continue
+        updated.append(dict(msg))
+    return updated
 
 
 def build_sample_sft_messages(
@@ -279,9 +316,27 @@ def run_sft_warmup(config: SFTWarmupConfig, *, dry_run: bool = False) -> dict[st
         )
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    if "scenario" in dataset.column_names and len(dataset) > 0:
+        first_sc = dataset[0].get("scenario")
+        if isinstance(first_sc, dict):
+            ds_pack = first_sc.get("domain_pack")
+            if isinstance(ds_pack, str) and ds_pack != config.domain_pack:
+                raise ValueError(
+                    f"Dataset {config.train_jsonl} has domain_pack='{ds_pack}', "
+                    f"which does not match --domain-pack '{config.domain_pack}'."
+                )
     extra_cols = [c for c in dataset.column_names if c != "messages"]
     if extra_cols:
         dataset = dataset.remove_columns(extra_cols)
+    dataset = dataset.map(
+        lambda row: {
+            "messages": reformat_sft_messages(
+                row["messages"],
+                domain_pack=config.domain_pack,
+                tool_call_format=config.tool_call_format,
+            )
+        }
+    )
     tpl = getattr(tokenizer, "chat_template", None)
     if isinstance(tpl, str) and "<tool_response>" in tpl:
         dataset = dataset.map(

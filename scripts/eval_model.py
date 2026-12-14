@@ -19,9 +19,9 @@ from mcp_rlvr.core.schemas import AuditReport, AuditStatus, ScenarioSpec
 from mcp_rlvr.core.training_utils import (
     apply_chat_template_compat,
     configure_tokenizer_for_training,
+    decode_generation_preserving_tags,
     from_pretrained_dtype_kwargs,
     is_peft_adapter_dir,
-    normalize_thinking_reply,
     read_adapter_base_model,
     reconstruct_openai_compat_reply,
     resolve_model_device,
@@ -119,7 +119,7 @@ def _load_hf_local_generator(
         with torch.no_grad():
             out = hf_model.generate(**gen_kwargs)
         new_toks = out[0, input_ids.shape[1] :]
-        return normalize_thinking_reply(str(tokenizer.decode(new_toks, skip_special_tokens=True)))
+        return decode_generation_preserving_tags(tokenizer, new_toks)
 
     return _generate
 
@@ -172,6 +172,8 @@ def evaluate_scenarios(
     max_failure_dumps: int = 50,
 ) -> dict[str, Any]:
     """Evaluate a policy backend across ``scenarios`` via MCPDataPrepEnv with diagnostics."""
+    if backend == "hf-local" and not model:
+        raise ValueError("--model is required for hf-local backend")
     env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
     local_gen = (
         _load_hf_local_generator(
@@ -185,8 +187,6 @@ def evaluate_scenarios(
         if backend == "hf-local"
         else None
     )
-    if backend == "hf-local" and not model:
-        raise ValueError("--model is required for hf-local backend")
 
     rewards: list[float] = []
     exact_ones = 0

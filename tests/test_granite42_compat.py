@@ -34,6 +34,7 @@ from mcp_rlvr.core.training_utils import (
     sync_model_pad_token_id,
 )
 from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
+from mcp_rlvr.domains.wealthtech.skinner import AdvisorLinguisticSkinner
 from mcp_rlvr.domains.wealthtech.world import build_world
 from scripts.eval_model import _parse_args as parse_eval_args
 from scripts.generate_dataset import generate_dataset
@@ -1157,3 +1158,44 @@ def test_oracle_granite_tool_format_and_intermediate_thoughts_round_trip(tmp_pat
     assert tool_msgs
     assert all("<function=" in c for c in tool_msgs)
     assert all('{"tool_name"' not in c for c in tool_msgs)
+
+
+def test_advisor_skinner_core_sentence_paraphrasing_diversity_and_invariance() -> None:
+    """Verify AdvisorLinguisticSkinner genuinely paraphrases core prompts with 100% invariance."""
+    train_skinner = AdvisorLinguisticSkinner(style_mode="train_diverse")
+    ood_skinner = AdvisorLinguisticSkinner(style_mode="ood")
+    rewritten_count = 0
+    env = MCPDataPrepEnv(max_turns=6, domain_pack="ria_extended")
+    try:
+        for seed, pack in [
+            *((s, "core_8") for s in range(40)),
+            *((s, "ria_extended") for s in range(20, 25)),
+        ]:
+            bundle = build_world(seed, domain_pack=pack, compound_traps=True)
+            try:
+                base_sc = bundle.scenario
+                base_oracle = solve_world(bundle)
+            finally:
+                bundle.close()
+
+            train_p = train_skinner.skin_prompt(base_sc.prompt, seed=seed)
+            ood_p = ood_skinner.skin_prompt(base_sc.prompt, seed=seed)
+            assert train_p != ood_p
+            if base_sc.prompt not in train_p:
+                rewritten_count += 1
+
+            for skinned_p in (train_p, ood_p):
+                skinned_sc = base_sc.model_copy(update={"prompt": skinned_p})
+                env.reset(skinned_sc)
+                assert env.oracle.expected_status == base_oracle.expected_status
+                assert env.oracle.expected_finding_codes == base_oracle.expected_finding_codes
+                done = False
+                reward = 0.0
+                for turn in oracle_action_turns(env.oracle):
+                    _, reward, done, _ = env.step(turn)
+                assert done and reward == 1.0
+    finally:
+        env.close()
+
+    # Vast majority of non-task/non-marketing slots must have their core sentence rewritten
+    assert rewritten_count >= 30

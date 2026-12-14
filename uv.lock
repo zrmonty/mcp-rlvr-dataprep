@@ -587,7 +587,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10,<3.0" },
     { name = "redis", marker = "extra == 'adapters'", specifier = ">=5.0" },
     { name = "transformers", marker = "extra == 'train'", specifier = ">=4.57.1" },
-    { name = "trl", marker = "extra == 'train'", specifier = ">=0.15" },
+    { name = "trl", marker = "extra == 'train'", specifier = ">=0.27" },
 ]
 provides-extras = ["train", "adapters"]
 

@@ -18,6 +18,7 @@ _F1_REWARD_WEIGHT = 0.50
 _PROCESS_COVERAGE_WEIGHT = 0.20
 _DUPLICATE_PENALTY = 0.05
 _PROCESS_MIN = -0.15
+_STAGE1_FAIL_REWARD = -1.0
 _STAGE2_PENALTY = -0.50
 
 _COMPOSITE_TOOLS: frozenset[str] = frozenset(
@@ -69,14 +70,14 @@ def verify_trajectory(
     oracle: OracleSolution,
 ) -> VerificationResult:
     """Execute the 4-stage deterministic verifier on a completed trajectory."""
-    # Stage 1: Schema Gate & findings/finding_codes consistency (returns 0.0 immediately)
+    # Stage 1: Schema Gate & findings/finding_codes consistency (-1.0 < Stage 2 -0.5)
     schema_ok, report, schema_errors = run_schema_gate(trajectory.final_response)
     if not schema_ok or report is None:
         return VerificationResult(
             stage1_schema_ok=False,
             passed_grounding=False,
             passed_compliance=False,
-            total_reward=0.0,
+            total_reward=_STAGE1_FAIL_REWARD,
             failure_reasons=schema_errors,
             parsed_report=None,
         )

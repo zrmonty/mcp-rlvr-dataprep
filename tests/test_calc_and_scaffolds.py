@@ -108,7 +108,7 @@ def test_env_max_turns_and_malformed_calls() -> None:
 
         obs6, r6, d6, info6 = env.step("still no final report")
         assert d6 is True
-        assert r6 == 0.0
+        assert r6 == -1.0
         assert obs6["turn_limit_exceeded"] is True
         assert info6["verification"]["stage1_schema_ok"] is False
     finally:
@@ -217,7 +217,7 @@ def test_dataset_sft_grpo_and_eval_scaffolds(tmp_path: Path) -> None:
     assert rlvr_reward_func(
         ["<think>bad</think><final_report>{}</final_report>"],
         seed=[0],
-    ) == [0.0]
+    ) == [-1.0]
 
     # Evaluate generated eval split with oracle & always-escalate backends
     eval_scenarios = [build_world(1_000 + i).scenario for i in range(20)]

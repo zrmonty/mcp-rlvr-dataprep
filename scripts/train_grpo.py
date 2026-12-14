@@ -24,10 +24,10 @@ from mcp_rlvr.core.training_utils import (
     build_filtered_hf_config,
     build_transformers_wall_time_callback,
     configure_tokenizer_for_training,
+    decode_generation_preserving_tags,
     from_pretrained_dtype_kwargs,
     inference_mode_for_generation,
     is_peft_adapter_dir,
-    normalize_thinking_reply,
     prepare_messages_for_tokenizer,
     prepare_model_for_gradient_checkpointing,
     read_adapter_base_model,
@@ -35,6 +35,7 @@ from mcp_rlvr.core.training_utils import (
     resolve_model_device,
     resolve_runtime_optimizer,
     sync_model_pad_token_id,
+    verify_trl_grpo_rollout_support,
 )
 
 
@@ -121,6 +122,37 @@ def resolve_resume_checkpoint(
         resume_from_checkpoint,
         must_exist=must_exist,
     )
+
+
+def resolve_effective_grpo_beta(
+    requested_beta: float,
+    *,
+    is_peft_adapter: bool,
+    training_mode: Literal["lora", "full"],
+    emit_warning: bool = True,
+) -> float:
+    """Disable KL penalty when resuming GRPO directly on an unmerged PEFT SFT adapter.
+
+    TRL ``GRPOTrainer`` computes KL logprobs on PEFT models via ``model.disable_adapter()``,
+    which reverts all the way back to the pre-SFT base model instead of the SFT warmup
+    policy. For LoRA-on-SFT runs, forcing ``beta=0.0`` (DAPO standard) prevents pulling
+    the policy backward away from SFT; merge SFT weights first if SFT-anchored KL is desired.
+    """
+    if training_mode == "lora" and is_peft_adapter and requested_beta > 0.0:
+        if emit_warning:
+            print(
+                json.dumps(
+                    {
+                        "event": "grpo_peft_sft_kl_disabled",
+                        "requested_beta": float(requested_beta),
+                        "effective_beta": 0.0,
+                        "reason": "trl_disable_adapter_reverts_to_pre_sft_base",
+                    }
+                ),
+                flush=True,
+            )
+        return 0.0
+    return float(requested_beta)
 
 
 @dataclass(slots=True)
@@ -446,6 +478,69 @@ def _extract_batch_ids_and_logprobs(
     ]
 
 
+def _compute_batch_logprobs_via_forward(
+    model: Any,
+    sequences: Any,
+    prompt_mask: Any,
+    prompt_len: int,
+    *,
+    temperature: float,
+    torch_mod: Any,
+    eos_token_id: int | None = None,
+    pad_token_id: int | None = None,
+    chunk_size: int = 256,
+) -> list[tuple[list[int], list[float]]]:
+    """Compute exact unwarped policy logprobs via one chunked no-grad forward pass.
+
+    Avoids holding a ``(max_new_tokens, batch, vocab)`` fp32 ``scores`` tuple in GPU VRAM
+    and avoids ``TopPLogitsWarper`` ``-inf`` distortion on sampled logprobs.
+    """
+    batch_size = int(sequences.shape[0])
+    gen_tensor = sequences[:, prompt_len:]
+    gen_len = int(gen_tensor.shape[1])
+    if gen_len == 0:
+        return [([], []) for _ in range(batch_size)]
+
+    if pad_token_id is not None and pad_token_id != eos_token_id:
+        gen_mask = (gen_tensor != int(pad_token_id)).to(prompt_mask.dtype)
+    else:
+        gen_mask = torch_mod.ones(
+            (batch_size, gen_len), dtype=prompt_mask.dtype, device=sequences.device
+        )
+    full_mask = torch_mod.cat([prompt_mask, gen_mask], dim=1)
+
+    fwd_out = model(input_ids=sequences, attention_mask=full_mask, use_cache=False)
+    logits = fwd_out.logits
+    inv_temp = 1.0 / float(temperature)
+    lp_chunks: list[Any] = []
+    for start in range(0, gen_len, chunk_size):
+        end = min(gen_len, start + chunk_size)
+        chunk_logits = logits[:, prompt_len - 1 + start : prompt_len - 1 + end, :].float()
+        if inv_temp != 1.0:
+            chunk_logits = chunk_logits * inv_temp
+        chunk_targets = gen_tensor[:, start:end]
+        chunk_nll = torch_mod.nn.functional.cross_entropy(
+            chunk_logits.reshape(-1, chunk_logits.shape[-1]),
+            chunk_targets.reshape(-1),
+            reduction="none",
+        ).view(batch_size, end - start)
+        lp_chunks.append((-chunk_nll).cpu())
+        del chunk_logits, chunk_nll
+
+    lp_rows: list[list[float]] = torch_mod.cat(lp_chunks, dim=1).tolist()
+    gen_rows: list[list[int]] = gen_tensor.cpu().tolist()
+    del fwd_out, logits, full_mask, gen_mask, gen_tensor, lp_chunks
+    return [
+        _trim_gen_ids_and_logprobs(
+            gen_rows[row_idx],
+            lp_rows[row_idx],
+            eos_token_id=eos_token_id,
+            pad_token_id=pad_token_id,
+        )
+        for row_idx in range(batch_size)
+    ]
+
+
 def _supports_batched_scored_generate(model: Any, tokenizer: Any) -> bool:
     try:
         sig = inspect.signature(model.generate)
@@ -467,6 +562,7 @@ def _generate_turn_batch(
     temperature: float,
     top_p: float = 0.95,
     reasoning_effort: Literal["full", "low"] = "full",
+    token_id_batches: list[list[int]] | None = None,
 ) -> list[tuple[str, list[int] | None, list[float] | None]]:
     """Generate one synchronized turn for a batch of active multi-turn conversations."""
     try:
@@ -479,18 +575,22 @@ def _generate_turn_batch(
 
     with inference_mode_for_generation(model), no_grad_ctx:
         if _supports_batched_scored_generate(model, tokenizer):
-            tok_lists: list[list[int]] = [
-                _to_int_list(
-                    apply_chat_template_compat(
-                        tokenizer,
-                        msgs,
-                        tokenize=True,
-                        add_generation_prompt=True,
-                        reasoning_effort=reasoning_effort,
+            if token_id_batches is not None:
+                tok_lists: list[list[int]] = [list(t) for t in token_id_batches]
+            else:
+                tok_lists = [
+                    _to_int_list(
+                        apply_chat_template_compat(
+                            tokenizer,
+                            msgs,
+                            tokenize=True,
+                            add_generation_prompt=True,
+                            reasoning_effort=reasoning_effort,
+                            truncate_history_thinking=False,
+                        )
                     )
-                )
-                for msgs in message_batches
-            ]
+                    for msgs in message_batches
+                ]
             max_len = max(len(t) for t in tok_lists)
             eos_id = getattr(tokenizer, "eos_token_id", None)
             pad_id = getattr(tokenizer, "pad_token_id", None)
@@ -512,6 +612,14 @@ def _generate_turn_batch(
                 input_tensor = padded_ids
                 mask_tensor = attn_masks
 
+            nn_module_cls = getattr(getattr(torch, "nn", None), "Module", None)
+            use_forward_logprobs = bool(
+                torch is not None
+                and isinstance(nn_module_cls, type)
+                and isinstance(model, nn_module_cls)
+                and hasattr(input_tensor, "shape")
+            )
+
             gen_params = inspect.signature(model.generate).parameters
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in gen_params.values())
             gen_kwargs: dict[str, Any] = {
@@ -521,7 +629,7 @@ def _generate_turn_batch(
                 "do_sample": True,
                 "temperature": temperature,
                 "pad_token_id": int(pad_id),
-                "output_scores": True,
+                "output_scores": not use_forward_logprobs,
                 "return_dict_in_generate": True,
             }
             if "use_cache" in gen_params or has_var_kw:
@@ -531,27 +639,37 @@ def _generate_turn_batch(
 
             gen_out = model.generate(**gen_kwargs)
             sequences = getattr(gen_out, "sequences", gen_out)
-            scores = getattr(gen_out, "scores", None)
-            has_scores = scores is not None
 
-            extracted = _extract_batch_ids_and_logprobs(
-                sequences,
-                max_len,
-                scores,
-                len(message_batches),
-                torch_mod=torch,
-                eos_token_id=eos_id,
-                pad_token_id=pad_id,
-            )
-            del scores, sequences, gen_out
-            if torch is not None and hasattr(torch, "cuda") and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            if use_forward_logprobs:
+                extracted = _compute_batch_logprobs_via_forward(
+                    model,
+                    sequences,
+                    mask_tensor,
+                    max_len,
+                    temperature=temperature,
+                    torch_mod=torch,
+                    eos_token_id=eos_id,
+                    pad_token_id=pad_id,
+                )
+                has_scores = True
+                del sequences, gen_out
+            else:
+                scores = getattr(gen_out, "scores", None)
+                has_scores = scores is not None
+                extracted = _extract_batch_ids_and_logprobs(
+                    sequences,
+                    max_len,
+                    scores,
+                    len(message_batches),
+                    torch_mod=torch,
+                    eos_token_id=eos_id,
+                    pad_token_id=pad_id,
+                )
+                del scores, sequences, gen_out
 
             results: list[tuple[str, list[int] | None, list[float] | None]] = []
             for gen_ids, lps in extracted:
-                reply = normalize_thinking_reply(
-                    str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-                )
+                reply = decode_generation_preserving_tags(tokenizer, gen_ids)
                 results.append(
                     (
                         reply,
@@ -583,6 +701,7 @@ def _generate_turn_batch(
                 add_generation_prompt=True,
                 return_tensors="pt",
                 reasoning_effort=reasoning_effort,
+                truncate_history_thinking=False,
             ).to(fallback_device)
             prompt_len = int(input_ids.shape[1])
             gen_kwargs = {
@@ -615,16 +734,12 @@ def _generate_turn_batch(
                     pad_token_id=pad_id,
                 )
                 del scores, sequences, gen_out
-                reply = normalize_thinking_reply(
-                    str(tokenizer.decode(gen_ids, skip_special_tokens=True))
-                )
+                reply = decode_generation_preserving_tags(tokenizer, gen_ids)
                 fallback_results.append((reply, gen_ids, lps))
             else:
                 new_tokens = sequences[0, prompt_len:]
                 del scores, sequences, gen_out
-                reply = normalize_thinking_reply(
-                    str(tokenizer.decode(new_tokens, skip_special_tokens=True))
-                )
+                reply = decode_generation_preserving_tags(tokenizer, new_tokens)
                 fallback_results.append((reply, None, None))
         return fallback_results
 
@@ -736,6 +851,7 @@ def build_trl_rollout_func(
                         }
                     )
 
+                has_chat_template = isinstance(getattr(tokenizer, "chat_template", None), str)
                 while any(not st["done"] for st in states):
                     active_states = [st for st in states if not st["done"]]
                     max_remaining = max(
@@ -750,6 +866,11 @@ def build_trl_rollout_func(
                         temperature=temperature,
                         top_p=top_p,
                         reasoning_effort=reasoning_effort,
+                        token_id_batches=(
+                            [st["prompt_ids"] + st["comp_ids"] for st in active_states]
+                            if has_chat_template
+                            else None
+                        ),
                     )
                     for st, (reply_text, tok_ids, tok_lps) in zip(
                         active_states, gen_batch, strict=True
@@ -768,10 +889,15 @@ def build_trl_rollout_func(
                         st["logprobs"].extend(asst_lps)
 
                         obs, reward, done, _ = st["env"].step(reply_text)
-                        st["reward"] = float(reward)
-                        if done or len(st["comp_ids"]) >= max_completion_length:
+                        if done:
+                            st["reward"] = float(reward)
                             st["done"] = True
                             continue
+                        if len(st["comp_ids"]) >= max_completion_length:
+                            st["reward"] = -1.0
+                            st["done"] = True
+                            continue
+                        st["reward"] = float(reward)
 
                         tool_msg = format_tool_response(obs.get("tool_results", []))
                         prev_ids = st["prompt_ids"] + st["comp_ids"]
@@ -783,6 +909,7 @@ def build_trl_rollout_func(
                                 tokenize=True,
                                 add_generation_prompt=True,
                                 reasoning_effort=reasoning_effort,
+                                truncate_history_thinking=False,
                             )
                         )
                         if (
@@ -819,6 +946,7 @@ def build_trl_rollout_func(
                         st["comp_mask"].extend([0] * len(tool_toks))
                         st["logprobs"].extend([0.0] * len(tool_toks))
                         if len(st["comp_ids"]) >= max_completion_length:
+                            st["reward"] = -1.0
                             st["done"] = True
 
                 for st in states:
@@ -884,10 +1012,17 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
         resolved_optim = resolve_runtime_optimizer(
             config.optim, training_mode=config.training_mode, check_available=False
         )
+        effective_beta = resolve_effective_grpo_beta(
+            config.beta,
+            is_peft_adapter=is_peft_adapter_dir(config.model_name),
+            training_mode=config.training_mode,
+            emit_warning=False,
+        )
         return {
             "mode": "dry_run",
             "config": config.model_dump(mode="json"),
             "resolved_optim": resolved_optim,
+            "effective_beta": effective_beta,
             "resolved_resume_checkpoint": resolved_resume,
             "system_prompt_chars": len(sys_prompt),
             "smoke_reward": rollout.reward,
@@ -961,6 +1096,8 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     from datasets import load_dataset
     from trl import GRPOConfig, GRPOTrainer
 
+    verify_trl_grpo_rollout_support(GRPOTrainer)
+
     if config.training_mode == "full":
         if is_adapter:
             raise ValueError(
@@ -1018,17 +1155,32 @@ def run_training(config: GRPOTrainingConfig, *, dry_run: bool = False) -> dict[s
     sync_model_pad_token_id(model, tokenizer)
 
     dataset = load_dataset("json", data_files=str(config.train_jsonl), split="train")
+    if "scenario" in dataset.column_names and len(dataset) > 0:
+        first_sc = dataset[0].get("scenario")
+        if isinstance(first_sc, dict):
+            ds_pack = first_sc.get("domain_pack")
+            if isinstance(ds_pack, str) and ds_pack != config.domain_pack:
+                raise ValueError(
+                    f"Dataset {config.train_jsonl} has domain_pack='{ds_pack}', "
+                    f"which does not match --domain-pack '{config.domain_pack}'."
+                )
     keep_cols = {"prompt", "seed", "scenario"}
     extra_cols = [c for c in dataset.column_names if c not in keep_cols]
     if extra_cols:
         dataset = dataset.remove_columns(extra_cols)
     scenario_pool = load_scenario_pool(config.train_jsonl) if config.train_jsonl.exists() else None
+    effective_beta = resolve_effective_grpo_beta(
+        config.beta,
+        is_peft_adapter=is_adapter,
+        training_mode=config.training_mode,
+        emit_warning=True,
+    )
     use_hf_gc = not loaded_with_unsloth
     grpo_kwargs: dict[str, Any] = {
         "output_dir": str(config.output_dir),
         "learning_rate": config.learning_rate,
         "lr_scheduler_type": config.lr_scheduler_type,
-        "beta": config.beta,
+        "beta": effective_beta,
         "epsilon": config.epsilon,
         "epsilon_high": config.epsilon_high,
         "mask_truncated_completions": config.mask_truncated_completions,
