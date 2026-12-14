@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
+import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -243,10 +245,13 @@ def _build_record_for_seed(
     )
 
 
-def _generate_chunk_worker(args: tuple[Any, ...]) -> list[tuple[str, str, str]]:
+def _generate_chunk_worker(
+    args: tuple[Any, ...],
+) -> tuple[str, dict[str, int], dict[str, int]]:
     (
         split,
         seeds,
+        part_path_str,
         domain_pack,
         tool_call_format,
         include_tool_thoughts,
@@ -263,22 +268,28 @@ def _generate_chunk_worker(args: tuple[Any, ...]) -> list[tuple[str, str, str]]:
         llm_base_url=llm_base_url,
         llm_model=llm_model,
     )
+    status_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {}
+    part_path = Path(part_path_str)
     env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
     try:
-        return [
-            _build_record_for_seed(
-                seed,
-                split=split,
-                domain_pack=domain_pack,
-                tool_call_format=tool_call_format,
-                include_tool_thoughts=include_tool_thoughts,
-                compound_traps=compound_traps,
-                ood_mode=ood_mode,
-                active_skinner=active_skinner,
-                env=env,
-            )
-            for seed in seeds
-        ]
+        with part_path.open("w", encoding="utf-8", newline="\n") as fh:
+            for seed in seeds:
+                line_json, st, cat = _build_record_for_seed(
+                    seed,
+                    split=split,
+                    domain_pack=domain_pack,
+                    tool_call_format=tool_call_format,
+                    include_tool_thoughts=include_tool_thoughts,
+                    compound_traps=compound_traps,
+                    ood_mode=ood_mode,
+                    active_skinner=active_skinner,
+                    env=env,
+                )
+                fh.write(line_json + "\n")
+                status_counts[st] = status_counts.get(st, 0) + 1
+                category_counts[cat] = category_counts.get(cat, 0) + 1
+        return part_path_str, status_counts, category_counts
     finally:
         env.close()
 
@@ -309,35 +320,41 @@ def _generate_split(
     if workers > 1 and count >= 20 and type(skinner) in {NoOpTextSkinner, AdvisorLinguisticSkinner}:
         chunk_size = max(1, (count + workers - 1) // workers)
         chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
-        tasks = [
-            (
-                split,
-                chunk,
-                domain_pack,
-                tool_call_format,
-                include_tool_thoughts,
-                compound_traps,
-                ood_mode,
-                skinner_name,
-                style_mode,
-                llm_base_url,
-                llm_model,
-            )
-            for chunk in chunks
-        ]
-        rows: list[tuple[str, str, str]] = []
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            for chunk_rows in pool.map(_generate_chunk_worker, tasks):
-                rows.extend(chunk_rows)
-        with output_path.open("w", encoding="utf-8") as fh:
-            for line_json, st, cat in rows:
-                fh.write(line_json + "\n")
-                status_counts[st] = status_counts.get(st, 0) + 1
-                category_counts[cat] = category_counts.get(cat, 0) + 1
+        with tempfile.TemporaryDirectory(
+            dir=output_path.parent, prefix=f".{output_path.stem}_parts_"
+        ) as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            tasks = [
+                (
+                    split,
+                    chunk,
+                    str(tmp_root / f"part_{chunk_idx:04d}.jsonl"),
+                    domain_pack,
+                    tool_call_format,
+                    include_tool_thoughts,
+                    compound_traps,
+                    ood_mode,
+                    skinner_name,
+                    style_mode,
+                    llm_base_url,
+                    llm_model,
+                )
+                for chunk_idx, chunk in enumerate(chunks)
+            ]
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                chunk_results = list(pool.map(_generate_chunk_worker, tasks))
+            with output_path.open("wb") as out_fh:
+                for part_path_str, part_statuses, part_categories in chunk_results:
+                    with Path(part_path_str).open("rb") as part_fh:
+                        shutil.copyfileobj(part_fh, out_fh)
+                    for st, cnt in part_statuses.items():
+                        status_counts[st] = status_counts.get(st, 0) + cnt
+                    for cat, cnt in part_categories.items():
+                        category_counts[cat] = category_counts.get(cat, 0) + cnt
     else:
         env = MCPDataPrepEnv(max_turns=6, domain_pack=domain_pack)
         try:
-            with output_path.open("w", encoding="utf-8") as fh:
+            with output_path.open("w", encoding="utf-8", newline="\n") as fh:
                 for seed in seeds:
                     line_json, st, cat = _build_record_for_seed(
                         seed,

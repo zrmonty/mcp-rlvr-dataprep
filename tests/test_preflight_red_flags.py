@@ -20,6 +20,7 @@ from mcp_rlvr.domains.wealthtech.oracle import oracle_action_turns, solve_world
 from mcp_rlvr.domains.wealthtech.world import build_world
 from mcp_rlvr.verifier.rubric import verify_trajectory
 from scripts.eval_model import evaluate_scenarios
+from scripts.generate_dataset import generate_dataset
 from scripts.train_grpo import build_trl_rollout_func, resolve_effective_grpo_beta
 from scripts.train_sft import build_sample_sft_messages, reformat_sft_messages
 
@@ -346,3 +347,38 @@ def test_grpo_disables_kl_beta_on_unmerged_sft_peft_adapter(
     out = capsys.readouterr().out
     assert "grpo_peft_sft_kl_disabled" in out
     assert "trl_disable_adapter_reverts_to_pre_sft_base" in out
+
+
+def test_generate_dataset_multiworker_part_files_match_single_worker(tmp_path: Path) -> None:
+    """Verify multi-worker part-file merge matches single-worker output byte-for-byte."""
+    out_single = tmp_path / "single"
+    out_multi = tmp_path / "multi"
+    sum_single = generate_dataset(
+        output_dir=out_single,
+        train_count=24,
+        eval_count=0,
+        domain_pack="core_8",
+        compound_traps=True,
+        skinner_name="advisor_diverse",
+        workers=1,
+    )
+    sum_multi = generate_dataset(
+        output_dir=out_multi,
+        train_count=24,
+        eval_count=0,
+        domain_pack="core_8",
+        compound_traps=True,
+        skinner_name="advisor_diverse",
+        workers=3,
+    )
+    single_bytes = (out_single / "train_scenarios.jsonl").read_bytes()
+    multi_bytes = (out_multi / "train_scenarios.jsonl").read_bytes()
+    assert multi_bytes == single_bytes
+    assert b"\r\n" not in multi_bytes
+    assert sum_multi["train"]["status_counts"] == sum_single["train"]["status_counts"]
+    assert sum_multi["train"]["category_counts"] == sum_single["train"]["category_counts"]
+    # Verify temporary part directories were cleaned up
+    assert [p.name for p in sorted(out_multi.iterdir())] == [
+        "eval_scenarios.jsonl",
+        "train_scenarios.jsonl",
+    ]
